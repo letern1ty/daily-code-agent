@@ -150,6 +150,15 @@ interface KbDashboardData {
     staleCandidates: number
     weakRecords: number
   }
+  weeklyAudits: Array<{
+    date: string
+    healthScore: number | null
+    dimensions: Array<{ name: string; got: number; full: number; note: string }>
+    totalRecords: number | null
+    nearDuplicates: number | null
+    coverage: { covered: number; classified: number; ratio: number } | null
+    reportPath: string
+  }>
 }
 
 interface KbRecordSummary {
@@ -2263,6 +2272,10 @@ function KbDashboardPanel({ dashboard, error }: { dashboard: KbDashboardData | n
         { key: 'weakRecords' as const, label: '弱记录', value: dashboard.health.weakRecords },
       ]
     : []
+  const weeklyAudits = dashboard?.weeklyAudits ?? []
+  const scoredAudits = weeklyAudits.filter((audit) => audit.healthScore !== null).slice(-10)
+  const latestAudit = scoredAudits[scoredAudits.length - 1]
+  const latestReport = weeklyAudits[weeklyAudits.length - 1]
 
   return (
     <section className="kbDashboard panel" aria-label="知识库 Dashboard">
@@ -2352,6 +2365,37 @@ function KbDashboardPanel({ dashboard, error }: { dashboard: KbDashboardData | n
             <strong>健康检查</strong>
             <span>只读</span>
           </div>
+          {latestAudit ? (
+            <div className="kbWeeklyScore" title={latestAudit.dimensions.map((d) => `${d.name} ${d.got}/${d.full}`).join(' · ')}>
+              <strong className={latestAudit.healthScore! >= 85 ? 'scoreGood' : latestAudit.healthScore! >= 70 ? 'scoreWarn' : 'scoreBad'}>
+                {latestAudit.healthScore}
+              </strong>
+              <div className="kbWeeklyScoreMeta">
+                <span>周体检 Health Score · {latestAudit.date}</span>
+                <span>
+                  {latestAudit.totalRecords ?? '?'} 条记录
+                  {latestAudit.coverage ? ` · 图谱 4 层覆盖 ${Math.round(latestAudit.coverage.ratio * 100)}%` : ''}
+                </span>
+              </div>
+              <div className="kbScoreTrend" aria-label="Health Score 趋势">
+                {scoredAudits.map((audit) => (
+                  <i
+                    key={audit.date}
+                    title={`${audit.date}: ${audit.healthScore}`}
+                    style={{ height: `${Math.max(3, (audit.healthScore! / 100) * 26)}px` }}
+                  />
+                ))}
+              </div>
+            </div>
+          ) : latestReport ? (
+            <div className="kbWeeklyScore">
+              <strong className="scoreWarn">—</strong>
+              <div className="kbWeeklyScoreMeta">
+                <span>周体检 · 最近报告 {latestReport.date}</span>
+                <span>当前报告未解析到 Health Score（旧格式或格式变化）</span>
+              </div>
+            </div>
+          ) : null}
           <div className="kbHealthGrid">
             {healthItems.map((item) => (
               <button

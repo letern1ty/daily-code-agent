@@ -13,6 +13,7 @@ import {
   type WeakRecord,
 } from './kbAudit'
 import { readChromaRecords } from './chromaSqlite'
+import { readWeeklyAudits, type KbWeeklyAuditSummary } from './kbHealth'
 
 export const KB_COLLECTIONS = ['notes', 'decisions', 'bugs', 'apis', 'todos'] as const
 
@@ -102,6 +103,7 @@ export interface KbDashboardData {
     staleCandidates: StaleCandidate[]
     weakRecords: WeakRecord[]
   }
+  weeklyAudits: KbWeeklyAuditSummary[]
 }
 
 interface ProjectAliasFile {
@@ -122,11 +124,12 @@ export async function createKbDashboardData(options: KbDashboardOptions = {}): P
 
   const records = await readChromaRecords({ dbPath, collections: [...KB_COLLECTIONS] })
   const audit = createKbAuditReport(records, formatDate(now))
-  const [operations, aliasSummary, markdownMemories, memoryFileSet] = await Promise.all([
+  const [operations, aliasSummary, markdownMemories, memoryFileSet, weeklyAudits] = await Promise.all([
     readOperations(join(hupuKbRoot, 'operations.jsonl')),
     readAliasSummary(join(hupuKbRoot, 'project-aliases.json')),
     readMarkdownMemories(hupuKbRoot, codeRoot),
     readProjectMemoryFileSet(join(hupuKbRoot, 'projects')),
+    readWeeklyAudits(join(hupuKbRoot, 'reports/audits')),
   ])
 
   return {
@@ -144,6 +147,7 @@ export async function createKbDashboardData(options: KbDashboardOptions = {}): P
     markdownMemories,
     health: summarizeAudit(audit),
     healthDetails: summarizeAuditDetails(audit),
+    weeklyAudits,
   }
 }
 
