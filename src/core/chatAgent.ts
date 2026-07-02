@@ -5,22 +5,9 @@ import { discoverProjects } from './discoverProjects'
 import { createKbDashboardData } from './kbDashboard'
 import { runDailyReport } from './report'
 import { listDailyReports, saveDailyReport, type DailyReportRecord } from './reportHistory'
+import type { ChatAgentResult, ChatMessage, ReportStatus } from './types'
 
-export interface ChatMessage {
-  role: 'user' | 'assistant'
-  content: string
-}
-
-export interface ChatAgentResult {
-  message: string
-  sources: Array<{ type: 'report' | 'knowledge' | 'project' | 'action'; title: string; detail: string }>
-  action?: {
-    type: 'regenerate_report' | 'append_report' | 'set_report_status'
-    date?: string
-    status?: 'pending' | 'confirmed' | 'rewrite'
-  }
-  report?: DailyReportRecord
-}
+export type { ChatAgentResult, ChatMessage, ChatSource } from './types'
 
 export async function answerDailyAgentChat(
   config: AgentConfig,
@@ -115,7 +102,7 @@ export async function answerDailyAgentChat(
 type ChatCommand =
   | { type: 'regenerate_report'; date: string }
   | { type: 'append_report'; date: string; note: string }
-  | { type: 'set_report_status'; date: string; status: 'pending' | 'confirmed' | 'rewrite' }
+  | { type: 'set_report_status'; date: string; status: ReportStatus }
 
 function parseChatCommand(input: string, reports: DailyReportRecord[]): ChatCommand | null {
   const date = resolveDateHint(input, reports)
@@ -299,7 +286,7 @@ function truncate(value: string, limit: number): string {
   return value.length > limit ? `${value.slice(0, limit)}...` : value
 }
 
-function formatReportStatus(status: 'pending' | 'confirmed' | 'rewrite'): string {
+function formatReportStatus(status: ReportStatus): string {
   if (status === 'confirmed') {
     return '已确认'
   }

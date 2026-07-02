@@ -1,49 +1,22 @@
-export type KbSeverity = 'high' | 'medium' | 'low'
+import type {
+  ConflictCandidate,
+  DuplicateCandidate,
+  KbSeverity,
+  KnowledgeRecord,
+  MetadataIssue,
+  StaleCandidate,
+  WeakRecord,
+} from './types'
 
-export interface KnowledgeRecord {
-  collection: string
-  id: string
-  document: string
-  metadata: Record<string, unknown>
-}
-
-export interface MetadataIssue {
-  severity: KbSeverity
-  recordId: string
-  collection: string
-  missingRequired: string[]
-  missingRecommended: string[]
-}
-
-export interface DuplicateCandidate {
-  severity: KbSeverity
-  recordIds: string[]
-  reason: string
-  suggestion: string
-}
-
-export interface ConflictCandidate {
-  severity: KbSeverity
-  recordIds: string[]
-  topic: string
-  reason: string
-}
-
-export interface StaleCandidate {
-  severity: KbSeverity
-  recordId: string
-  collection: string
-  reason: string
-  suggestion: string
-}
-
-export interface WeakRecord {
-  severity: KbSeverity
-  recordId: string
-  collection: string
-  reason: string
-  suggestion: string
-}
+export type {
+  ConflictCandidate,
+  DuplicateCandidate,
+  KbSeverity,
+  KnowledgeRecord,
+  MetadataIssue,
+  StaleCandidate,
+  WeakRecord,
+} from './types'
 
 export interface KbAuditReport {
   generatedAt: string

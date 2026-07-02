@@ -2,69 +2,30 @@ import { Buffer } from 'node:buffer'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { AgentConfig } from './config'
+import type {
+  AgentDiscoveryDashboard,
+  AgentDiscoveryItem,
+  DiscoveryAction,
+  DiscoveryKind,
+  DiscoverySkillDraft,
+  DiscoveryStatus,
+  DiscoveryValidity,
+} from './types'
 
-export type DiscoveryStatus = 'candidate' | 'saved' | 'researching' | 'portable' | 'absorbed' | 'ignored'
-export type DiscoveryKind = 'agent-framework' | 'skill-workflow' | 'tool-use' | 'agent-product' | 'infra' | 'learning'
-export type DiscoveryValidity = 'high' | 'medium' | 'low'
-export type DiscoveryAction = 'ignore' | 'save' | 'research' | 'portable'
-
-export interface AgentDiscoveryItem {
-  id: string
-  name: string
-  fullName: string
-  url: string
-  description: string
-  kind: DiscoveryKind
-  status: DiscoveryStatus
-  stars: number
-  forks: number
-  openIssues: number
-  language?: string
-  license?: string
-  topics: string[]
-  pushedAt?: string
-  discoveredAt: string
-  updatedAt: string
-  score: number
-  scoreReasons: string[]
-  summary: string
-  reusableIdeas: string[]
-  risks: string[]
-  validity: DiscoveryValidity
-  action: DiscoveryAction
-  usefulness: string
-  evidence: string[]
-  readmeSignals: string[]
-  analyzedAt?: string
-  source: 'github-search' | 'manual'
-}
+export type {
+  AgentDiscoveryDashboard,
+  AgentDiscoveryItem,
+  DiscoveryAction,
+  DiscoveryFilters,
+  DiscoveryKind,
+  DiscoverySkillDraft,
+  DiscoveryStatus,
+  DiscoveryValidity,
+} from './types'
 
 export interface AgentDiscoveryStore {
   updatedAt?: string
   items: AgentDiscoveryItem[]
-}
-
-export interface DiscoveryFilters {
-  statuses: DiscoveryStatus[]
-  kinds: DiscoveryKind[]
-}
-
-export interface AgentDiscoveryDashboard {
-  updatedAt?: string
-  items: AgentDiscoveryItem[]
-  filters: DiscoveryFilters
-  stats: {
-    total: number
-    saved: number
-    portable: number
-    absorbed: number
-    ignored: number
-  }
-}
-
-export interface DiscoverySkillDraft {
-  path: string
-  markdown: string
 }
 
 interface GitHubRepo {

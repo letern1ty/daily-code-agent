@@ -1,15 +1,9 @@
 import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { AgentConfig } from './config'
-import type { DailyTokenUsage, ReportTag, TokenUsage } from './types'
+import type { DailyReportRecord, DailyTokenUsage, ReportRunMetadata, ReportTag, TokenUsage } from './types'
 
-export interface DailyReportRecord {
-  date: string
-  markdown: string
-  reportTags: ReportTag[]
-  tokenUsage?: DailyTokenUsage
-  summaryTokenUsage?: TokenUsage
-}
+export type { DailyReportRecord, ReportRunMetadata } from './types'
 
 export async function listDailyReports(config: AgentConfig): Promise<DailyReportRecord[]> {
   await mkdir(config.reportDir, { recursive: true })
@@ -44,9 +38,9 @@ export async function saveDailyReport(config: AgentConfig, date: string, markdow
   }
 }
 
-export async function getDailyRunMetadata(config: AgentConfig, date: string): Promise<Record<string, unknown>> {
+export async function getDailyRunMetadata(config: AgentConfig, date: string): Promise<ReportRunMetadata> {
   try {
-    return JSON.parse(await readFile(join(config.dataDir, 'runs', `${date}.json`), 'utf8')) as Record<string, unknown>
+    return JSON.parse(await readFile(join(config.dataDir, 'runs', `${date}.json`), 'utf8')) as ReportRunMetadata
   } catch {
     return {}
   }

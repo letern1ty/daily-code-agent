@@ -30,274 +30,33 @@ import {
 import { describeActionResult, type ActionKey, type ActionResultView } from './core/actionResults'
 import { splitMarkdownDate } from './core/markdownDisplay'
 import { describeTokenUsage } from './core/tokenUsage'
-import type { DailyTokenUsage } from './core/types'
+import type {
+  AgentDiscoveryDashboard,
+  AgentDiscoveryItem,
+  ChatAgentResult,
+  ChatSource,
+  DailyReportRecord,
+  DailyTokenUsage,
+  DiscoveryAction,
+  DiscoveryKind,
+  DiscoverySkillDraft,
+  DiscoveryStatus,
+  DiscoveryValidity,
+  KbDashboardData,
+  KbOperationEntry,
+  KbRecordSummary,
+  ProjectInfo,
+  QaRecordsSummary,
+  QaTool,
+  ReportRunMetadata,
+  ReportStatus,
+  StatusResponse,
+} from './core/types'
 import './App.css'
 
-interface ProjectInfo {
-  name: string
-  path: string
-  kind: 'git' | 'folder'
-  description?: string
-  tags?: string[]
-}
-
-interface XlsxCategoryTag {
-  id: string
-  label: string
-  group: string
-  detail?: string
-  column: number
-}
-
-interface ReportTag {
-  id: string
-  label: string
-  group: string
-  reason: string
-  confidence: 'high' | 'medium' | 'low'
-}
-
-interface StatusResponse {
-  config: {
-    scanRoot: string
-    reportTime: string
-    reportDir: string
-    llmEnabled: boolean
-  }
-  projects: ProjectInfo[]
-  tags: XlsxCategoryTag[]
-  reportTags: ReportTag[]
-  latestReport: string
-  reports: DailyReportRecord[]
-  qaRecordsSummary?: QaRecordsSummary
-}
-
-interface KbDashboardData {
-  generatedAt: string
-  dbPath: string
-  hupuKbRoot: string
-  totalRecords: number
-  collections: Array<{
-    collection: string
-    count: number
-  }>
-  types: Array<{
-    type: string
-    count: number
-  }>
-  projects: Array<{
-    project: string
-    total: number
-    byCollection: Record<string, number>
-    latestDate?: string
-    hasMemoryFile: boolean
-    memoryPath?: string
-  }>
-  records: KbRecordSummary[]
-  recentRecords: KbRecordSummary[]
-  operations: KbOperationEntry[]
-  healthDetails: {
-    metadataIssues: Array<{
-      severity: string
-      recordId: string
-      collection: string
-      missingRequired: string[]
-      missingRecommended: string[]
-    }>
-    duplicateCandidates: Array<{
-      severity: string
-      recordIds: string[]
-      reason: string
-      suggestion: string
-    }>
-    conflictCandidates: Array<{
-      severity: string
-      recordIds: string[]
-      topic: string
-      reason: string
-    }>
-    staleCandidates: Array<{
-      severity: string
-      recordId: string
-      collection: string
-      reason: string
-      suggestion: string
-    }>
-    weakRecords: Array<{
-      severity: string
-      recordId: string
-      collection: string
-      reason: string
-      suggestion: string
-    }>
-  }
-  aliasSummary: {
-    updatedAt?: string
-    defaultProject?: string
-    aliasCount: number
-    projects: string[]
-  }
-  markdownMemories: Array<{
-    path: string
-    label: string
-    exists: boolean
-    updatedAt?: string
-  }>
-  health: {
-    metadataIssues: number
-    duplicateCandidates: number
-    conflictCandidates: number
-    staleCandidates: number
-    weakRecords: number
-  }
-  weeklyAudits: Array<{
-    date: string
-    healthScore: number | null
-    dimensions: Array<{ name: string; got: number; full: number; note: string }>
-    totalRecords: number | null
-    nearDuplicates: number | null
-    coverage: { covered: number; classified: number; ratio: number } | null
-    reportPath: string
-  }>
-}
-
-interface KbRecordSummary {
-  collection: string
-  id: string
-  document: string
-  metadata: Record<string, unknown>
-}
-
-interface KbOperationEntry {
-  id: string
-  timestamp: string
-  action: string
-  collection: string | null
-  recordIds: string[]
-  files: string[]
-  risk: string
-  result: string
-  summary: string
-}
-
-interface DailyReportRecord {
-  date: string
-  markdown: string
-  reportTags: ReportTag[]
-  tokenUsage?: DailyTokenUsage
-}
-
-type ReportStatus = 'pending' | 'confirmed' | 'rewrite'
 type ActiveTab = 'reports' | 'agent' | 'discoveries' | 'knowledge' | 'settings'
 
-type DiscoveryStatus = 'candidate' | 'saved' | 'researching' | 'portable' | 'absorbed' | 'ignored'
-type DiscoveryKind = 'agent-framework' | 'skill-workflow' | 'tool-use' | 'agent-product' | 'infra' | 'learning'
-type DiscoveryValidity = 'high' | 'medium' | 'low'
-type DiscoveryAction = 'ignore' | 'save' | 'research' | 'portable'
 type DiscoveryCapability = 'all' | 'tools' | 'workflow' | 'memory' | 'evals' | 'guardrails' | 'coding' | 'product'
-
-interface AgentDiscoveryItem {
-  id: string
-  name: string
-  fullName: string
-  url: string
-  description: string
-  kind: DiscoveryKind
-  status: DiscoveryStatus
-  stars: number
-  forks: number
-  openIssues: number
-  language?: string
-  license?: string
-  topics: string[]
-  pushedAt?: string
-  discoveredAt: string
-  updatedAt: string
-  score: number
-  scoreReasons: string[]
-  summary: string
-  reusableIdeas: string[]
-  risks: string[]
-  validity: DiscoveryValidity
-  action: DiscoveryAction
-  usefulness: string
-  evidence: string[]
-  readmeSignals: string[]
-  analyzedAt?: string
-  source: 'github-search' | 'manual'
-}
-
-interface AgentDiscoveryDashboard {
-  updatedAt?: string
-  items: AgentDiscoveryItem[]
-  stats: {
-    total: number
-    saved: number
-    portable: number
-    absorbed: number
-    ignored: number
-  }
-}
-
-interface DiscoverySkillDraft {
-  path: string
-  markdown: string
-}
-
-interface ReportRunMetadata {
-  rawItems?: Array<{
-    project?: string
-    text?: string
-    module?: string
-    files?: string[]
-    evidence?: string[]
-  }>
-  items?: Array<{
-    project?: string
-    progress?: string
-    text?: string
-    requirement?: string
-    module?: string
-    files?: string[]
-    evidence?: string[]
-  }>
-}
-
-interface QaTokenUsage {
-  inputTokens: number
-  cacheReadTokens: number
-  cacheCreationTokens: number
-  outputTokens: number
-  reasoningOutputTokens: number
-  reportedTotalTokens: number
-  allTokens: number
-}
-
-interface QaRecord {
-  id: string
-  tool: 'codex' | 'claude-code' | 'opencode'
-  endedAt: string
-  userSummary: string
-  assistantSummary: string
-  usefulness: 'useful' | 'maybe' | 'not_useful'
-  tokenUsage: QaTokenUsage
-}
-
-interface QaRecordsSummary {
-  date: string
-  totalRecords: number
-  usefulRecords: number
-  maybeRecords: number
-  notUsefulRecords: number
-  tokenUsage: QaTokenUsage
-  tools: Array<{
-    tool: 'codex' | 'claude-code' | 'opencode'
-    records: number
-    usefulRecords: number
-    tokenUsage: QaTokenUsage
-  }>
-  recentUsefulRecords: QaRecord[]
-}
 
 interface ReportProjectSection {
   project: string
@@ -320,28 +79,11 @@ interface ReportCardView {
   totalItems: number
 }
 
-interface ChatSource {
-  type: 'report' | 'knowledge' | 'project' | 'action'
-  title: string
-  detail: string
-}
-
 interface AgentChatMessage {
   id: string
   role: 'user' | 'assistant'
   content: string
   sources?: ChatSource[]
-}
-
-interface AgentChatResponse {
-  message: string
-  sources: ChatSource[]
-  action?: {
-    type: 'regenerate_report' | 'append_report' | 'set_report_status'
-    date?: string
-    status?: ReportStatus
-  }
-  report?: DailyReportRecord
 }
 
 const CARD_PREVIEW_ITEM_LIMIT = 2
@@ -658,7 +400,7 @@ function App() {
             .map((message) => ({ role: message.role, content: message.content })),
         }),
       })
-      const data = (await response.json()) as AgentChatResponse
+      const data = (await response.json()) as ChatAgentResult
       if (!response.ok) {
         throw new Error((data as { message?: string })?.message ?? `请求失败：${response.status}`)
       }
@@ -3283,7 +3025,7 @@ function displayTagLabel(label: string): string {
   return label.replace(/[（(].*?[）)]/g, '').replace(/\s+/g, ' ').trim()
 }
 
-function formatQaToolTokens(summary: QaRecordsSummary | undefined, tool: 'codex' | 'claude-code' | 'opencode'): string {
+function formatQaToolTokens(summary: QaRecordsSummary | undefined, tool: QaTool): string {
   const value = summary?.tools.find((item) => item.tool === tool)?.tokenUsage.allTokens ?? 0
   return formatTokenCompact(value)
 }

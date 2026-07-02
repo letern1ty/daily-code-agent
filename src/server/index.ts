@@ -22,8 +22,8 @@ import {
   getAgentDiscoveryDashboard,
   refreshAgentDiscoveries,
   updateDiscoveryStatus,
-  type DiscoveryStatus,
 } from '../core/agentDiscovery'
+import type { DiscoveryStatus, StatusResponse } from '../core/types'
 
 const app = express()
 app.use(express.json())
@@ -40,7 +40,7 @@ app.get('/api/status', async (_request, response) => {
     getQaRecords(config, today),
   ])
 
-  response.json({
+  const payload: StatusResponse = {
     config: {
       scanRoot: config.scanRoot,
       reportTime: config.reportTime,
@@ -53,7 +53,8 @@ app.get('/api/status', async (_request, response) => {
     latestReport,
     reports,
     qaRecordsSummary: qaRecords.summary,
-  })
+  }
+  response.json(payload)
 })
 
 app.get('/api/reports', async (_request, response) => {

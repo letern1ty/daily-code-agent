@@ -2,18 +2,31 @@ import { existsSync } from 'node:fs'
 import { readdir, readFile, stat } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { homedir } from 'node:os'
-import {
-  createKbAuditReport,
-  type ConflictCandidate,
-  type DuplicateCandidate,
-  type KbAuditReport,
-  type KnowledgeRecord,
-  type MetadataIssue,
-  type StaleCandidate,
-  type WeakRecord,
-} from './kbAudit'
+import { createKbAuditReport, type KbAuditReport } from './kbAudit'
 import { readChromaRecords } from './chromaSqlite'
-import { readWeeklyAudits, type KbWeeklyAuditSummary } from './kbHealth'
+import { readWeeklyAudits } from './kbHealth'
+import type {
+  KbAliasSummary,
+  KbCollectionSummary,
+  KbDashboardData,
+  KbMarkdownMemorySummary,
+  KbOperationEntry,
+  KbProjectSummary,
+  KbRecordSummary,
+  KbTypeSummary,
+  KnowledgeRecord,
+} from './types'
+
+export type {
+  KbAliasSummary,
+  KbCollectionSummary,
+  KbDashboardData,
+  KbMarkdownMemorySummary,
+  KbOperationEntry,
+  KbProjectSummary,
+  KbRecordSummary,
+  KbTypeSummary,
+} from './types'
 
 export const KB_COLLECTIONS = ['notes', 'decisions', 'bugs', 'apis', 'todos'] as const
 
@@ -22,88 +35,6 @@ export interface KbDashboardOptions {
   hupuKbRoot?: string
   codeRoot?: string
   now?: Date
-}
-
-export interface KbCollectionSummary {
-  collection: string
-  count: number
-}
-
-export interface KbProjectSummary {
-  project: string
-  total: number
-  byCollection: Record<string, number>
-  latestDate?: string
-  hasMemoryFile: boolean
-  memoryPath?: string
-}
-
-export interface KbTypeSummary {
-  type: string
-  count: number
-}
-
-export interface KbRecordSummary {
-  collection: string
-  id: string
-  document: string
-  metadata: Record<string, unknown>
-}
-
-export interface KbOperationEntry {
-  id: string
-  timestamp: string
-  action: string
-  collection: string | null
-  recordIds: string[]
-  files: string[]
-  risk: string
-  result: string
-  summary: string
-}
-
-export interface KbAliasSummary {
-  updatedAt?: string
-  defaultProject?: string
-  aliasCount: number
-  projects: string[]
-}
-
-export interface KbMarkdownMemorySummary {
-  path: string
-  label: string
-  exists: boolean
-  updatedAt?: string
-}
-
-export interface KbDashboardData {
-  generatedAt: string
-  dbPath: string
-  hupuKbRoot: string
-  totalRecords: number
-  collections: KbCollectionSummary[]
-  types: KbTypeSummary[]
-  projects: KbProjectSummary[]
-  records: KbRecordSummary[]
-  recentRecords: KbRecordSummary[]
-  operations: KbOperationEntry[]
-  aliasSummary: KbAliasSummary
-  markdownMemories: KbMarkdownMemorySummary[]
-  health: {
-    metadataIssues: number
-    duplicateCandidates: number
-    conflictCandidates: number
-    staleCandidates: number
-    weakRecords: number
-  }
-  healthDetails: {
-    metadataIssues: MetadataIssue[]
-    duplicateCandidates: DuplicateCandidate[]
-    conflictCandidates: ConflictCandidate[]
-    staleCandidates: StaleCandidate[]
-    weakRecords: WeakRecord[]
-  }
-  weeklyAudits: KbWeeklyAuditSummary[]
 }
 
 interface ProjectAliasFile {

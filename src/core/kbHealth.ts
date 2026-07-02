@@ -1,22 +1,8 @@
 import { readdir, readFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import type { KbWeeklyAuditDimension, KbWeeklyAuditSummary } from './types'
 
-export interface KbWeeklyAuditDimension {
-  name: string
-  got: number
-  full: number
-  note: string
-}
-
-export interface KbWeeklyAuditSummary {
-  date: string
-  healthScore: number | null
-  dimensions: KbWeeklyAuditDimension[]
-  totalRecords: number | null
-  nearDuplicates: number | null
-  coverage: { covered: number; classified: number; ratio: number } | null
-  reportPath: string
-}
+export type { KbWeeklyAuditDimension, KbWeeklyAuditSummary } from './types'
 
 const WEEKLY_AUDIT_FILE = /^(\d{4}-\d{2}-\d{2})-weekly-audit\.md$/
 

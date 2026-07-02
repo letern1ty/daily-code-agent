@@ -7,61 +7,11 @@ import { join, relative } from 'node:path'
 import { promisify } from 'node:util'
 import { addDays } from 'date-fns'
 import type { AgentConfig } from './config'
+import type { QaRecord, QaRecordsResult, QaRecordsSummary, QaTokenUsage, QaTool } from './types'
 
 const execFileAsync = promisify(execFile)
 
-export type QaTool = 'codex' | 'claude-code' | 'opencode'
-export type QaUsefulness = 'useful' | 'maybe' | 'not_useful'
-
-export interface QaTokenUsage {
-  inputTokens: number
-  cacheReadTokens: number
-  cacheCreationTokens: number
-  outputTokens: number
-  reasoningOutputTokens: number
-  reportedTotalTokens: number
-  allTokens: number
-}
-
-export interface QaRecord {
-  id: string
-  date: string
-  tool: QaTool
-  sessionId: string
-  sourcePath: string
-  startedAt: string
-  endedAt: string
-  userSummary: string
-  assistantSummary: string
-  usefulness: QaUsefulness
-  usefulnessReason: string
-  decisionMethod: 'rules' | 'llm'
-  evidence: string[]
-  tokenUsage: QaTokenUsage
-  includedInReport: boolean
-}
-
-export interface QaRecordsSummary {
-  date: string
-  totalRecords: number
-  usefulRecords: number
-  maybeRecords: number
-  notUsefulRecords: number
-  tokenUsage: QaTokenUsage
-  tools: Array<{
-    tool: QaTool
-    records: number
-    usefulRecords: number
-    tokenUsage: QaTokenUsage
-  }>
-  recentUsefulRecords: QaRecord[]
-}
-
-export interface QaRecordsResult {
-  date: string
-  records: QaRecord[]
-  summary: QaRecordsSummary
-}
+export type { QaRecord, QaRecordsResult, QaRecordsSummary, QaTokenUsage, QaTool, QaUsefulness } from './types'
 
 export interface RefreshQaRecordsOptions {
   codexRoot?: string
