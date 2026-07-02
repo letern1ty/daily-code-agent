@@ -1,0 +1,225 @@
+import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+import { describe, expect, test } from 'vitest'
+import type { AgentConfig } from './config'
+import { classifyQaUsefulness, getQaRecords, refreshQaRecords } from './qaRecords'
+
+describe('qaRecords', () => {
+  test('refreshes Codex task records with token_count and useful summary', async () => {
+    const root = join(tmpdir(), `qa-codex-${Date.now()}`)
+    const codexDay = join(root, 'codex', 'sessions', '2026', '06', '16')
+    await mkdir(codexDay, { recursive: true })
+    await writeFile(
+      join(codexDay, 'rollout.jsonl'),
+      [
+        JSON.stringify({
+          type: 'response_item',
+          timestamp: '2026-06-16T02:00:01.000Z',
+          payload: {
+            type: 'message',
+            role: 'assistant',
+            content: [{ type: 'output_text', text: '已修复登录接口 token 透传问题，并补充回归测试。' }],
+          },
+        }),
+        JSON.stringify({
+          type: 'event_msg',
+          timestamp: '2026-06-16T02:00:02.000Z',
+          payload: {
+            type: 'token_count',
+            info: {
+              last_token_usage: {
+                input_tokens: 100,
+                cached_input_tokens: 40,
+                output_tokens: 20,
+                reasoning_output_tokens: 5,
+                total_tokens: 125,
+              },
+            },
+          },
+        }),
+        JSON.stringify({
+          type: 'event_msg',
+          timestamp: '2026-06-16T02:00:03.000Z',
+          payload: { type: 'task_complete' },
+        }),
+      ].join('\n'),
+      'utf8',
+    )
+
+    const config = makeConfig(root)
+    const result = await refreshQaRecords(config, '2026-06-16', {
+      codexRoot: join(root, 'codex'),
+      claudeRoot: join(root, 'claude'),
+    })
+
+    expect(result.records).toHaveLength(1)
+    expect(result.records[0]).toMatchObject({
+      tool: 'codex',
+      usefulness: 'useful',
+      decisionMethod: 'rules',
+      assistantSummary: '已修复登录接口 token 透传问题，并补充回归测试。',
+      includedInReport: true,
+      tokenUsage: {
+        inputTokens: 100,
+        cacheReadTokens: 40,
+        cacheCreationTokens: 0,
+        outputTokens: 20,
+        reasoningOutputTokens: 5,
+        reportedTotalTokens: 125,
+        allTokens: 125,
+      },
+    })
+
+    const saved = JSON.parse(await readFile(join(root, '.data', 'qa-records', '2026-06-16.json'), 'utf8')) as {
+      records: unknown[]
+    }
+    expect(saved.records).toHaveLength(1)
+  })
+
+  test('refreshes Claude user question with multiple assistant messages as one record', async () => {
+    const root = join(tmpdir(), `qa-claude-${Date.now()}`)
+    const claudeProject = join(root, 'claude', 'projects', '-Users-litianyu-code-demo')
+    await mkdir(claudeProject, { recursive: true })
+    await writeFile(
+      join(claudeProject, 'session.jsonl'),
+      [
+        JSON.stringify({
+          type: 'user',
+          timestamp: '2026-06-16T03:00:00.000Z',
+          sessionId: 'claude-session',
+          message: { content: '帮我优化日报 token 记录功能' },
+        }),
+        JSON.stringify({
+          type: 'assistant',
+          timestamp: '2026-06-16T03:00:10.000Z',
+          sessionId: 'claude-session',
+          message: {
+            content: [{ type: 'text', text: '已设计问答级 token 记录方案。' }],
+            usage: {
+              input_tokens: 10,
+              cache_read_input_tokens: 20,
+              cache_creation_input_tokens: 30,
+              output_tokens: 5,
+            },
+          },
+        }),
+        JSON.stringify({
+          type: 'assistant',
+          timestamp: '2026-06-16T03:00:20.000Z',
+          sessionId: 'claude-session',
+          message: {
+            content: [{ type: 'text', text: '已补充 API、测试和前端面板。' }],
+            usage: {
+              input_tokens: 11,
+              cache_read_input_tokens: 21,
+              cache_creation_input_tokens: 31,
+              output_tokens: 6,
+            },
+          },
+        }),
+      ].join('\n'),
+      'utf8',
+    )
+
+    const result = await refreshQaRecords(makeConfig(root), '2026-06-16', {
+      codexRoot: join(root, 'codex'),
+      claudeRoot: join(root, 'claude'),
+    })
+
+    expect(result.records).toHaveLength(1)
+    expect(result.records[0]).toMatchObject({
+      tool: 'claude-code',
+      userSummary: '帮我优化日报 token 记录功能',
+      assistantSummary: '已设计问答级 token 记录方案。 已补充 API、测试和前端面板。',
+      tokenUsage: {
+        inputTokens: 21,
+        cacheReadTokens: 41,
+        cacheCreationTokens: 61,
+        outputTokens: 11,
+        reportedTotalTokens: 32,
+        allTokens: 134,
+      },
+    })
+  })
+
+  test('classifies useful and not useful records by rules', () => {
+    expect(classifyQaUsefulness('怎么改登录接口', '已修复登录接口鉴权并补充测试', 10)).toMatchObject({
+      usefulness: 'useful',
+      decisionMethod: 'rules',
+    })
+    expect(classifyQaUsefulness('好的', '收到', 10)).toMatchObject({
+      usefulness: 'not_useful',
+      decisionMethod: 'rules',
+    })
+    expect(classifyQaUsefulness('', '', 0)).toMatchObject({
+      usefulness: 'not_useful',
+      decisionMethod: 'rules',
+    })
+  })
+
+  test('refresh is idempotent and getQaRecords returns summary', async () => {
+    const root = join(tmpdir(), `qa-idempotent-${Date.now()}`)
+    const claudeProject = join(root, 'claude', 'projects', 'demo')
+    await mkdir(claudeProject, { recursive: true })
+    await writeFile(
+      join(claudeProject, 'session.jsonl'),
+      [
+        JSON.stringify({
+          type: 'user',
+          timestamp: '2026-06-16T04:00:00.000Z',
+          sessionId: 'stable',
+          message: { content: '记录 API 路径' },
+        }),
+        JSON.stringify({
+          type: 'assistant',
+          timestamp: '2026-06-16T04:00:10.000Z',
+          sessionId: 'stable',
+          message: {
+            content: '接口路径为 GET /api/qa-records，返回问答记录。',
+            usage: { input_tokens: 5, output_tokens: 7 },
+          },
+        }),
+      ].join('\n'),
+      'utf8',
+    )
+    const config = makeConfig(root)
+
+    await refreshQaRecords(config, '2026-06-16', {
+      codexRoot: join(root, 'codex'),
+      claudeRoot: join(root, 'claude'),
+    })
+    await refreshQaRecords(config, '2026-06-16', {
+      codexRoot: join(root, 'codex'),
+      claudeRoot: join(root, 'claude'),
+    })
+    const result = await getQaRecords(config, '2026-06-16')
+
+    expect(result.records).toHaveLength(1)
+    expect(result.summary).toMatchObject({
+      date: '2026-06-16',
+      totalRecords: 1,
+      usefulRecords: 1,
+      maybeRecords: 0,
+      notUsefulRecords: 0,
+      tokenUsage: { allTokens: 12 },
+    })
+  })
+})
+
+function makeConfig(root: string): AgentConfig {
+  return {
+    scanRoot: root,
+    reportDir: join(root, 'reports'),
+    reportTime: '21:00',
+    timezone: 'Asia/Shanghai',
+    llmProvider: 'openai',
+    llmBaseUrl: 'https://api.openai.com/v1',
+    llmModel: 'gpt-4.1-mini',
+    authorEmails: [],
+    dataDir: join(root, '.data'),
+    profileDir: join(root, 'profiles'),
+    tagDir: join(root, 'tags'),
+    excludedProjects: [],
+  }
+}
