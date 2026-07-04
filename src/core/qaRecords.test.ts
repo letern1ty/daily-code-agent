@@ -14,6 +14,20 @@ describe('qaRecords', () => {
       join(codexDay, 'rollout.jsonl'),
       [
         JSON.stringify({
+          type: 'session_meta',
+          timestamp: '2026-06-16T02:00:00.000Z',
+          payload: { cwd: '/Users/litianyu/code/demo' },
+        }),
+        JSON.stringify({
+          type: 'event_msg',
+          timestamp: '2026-06-16T02:00:00.500Z',
+          payload: {
+            type: 'patch_apply_end',
+            success: true,
+            changes: { '/Users/litianyu/code/demo/src/login.ts': { type: 'update' } },
+          },
+        }),
+        JSON.stringify({
           type: 'response_item',
           timestamp: '2026-06-16T02:00:01.000Z',
           payload: {
@@ -56,6 +70,8 @@ describe('qaRecords', () => {
     expect(result.records).toHaveLength(1)
     expect(result.records[0]).toMatchObject({
       tool: 'codex',
+      cwd: '/Users/litianyu/code/demo',
+      modifiedPaths: ['/Users/litianyu/code/demo/src/login.ts'],
       usefulness: 'useful',
       decisionMethod: 'rules',
       assistantSummary: '已修复登录接口 token 透传问题，并补充回归测试。',
@@ -77,6 +93,64 @@ describe('qaRecords', () => {
     expect(saved.records).toHaveLength(1)
   })
 
+  test('backfills session-level modified paths to discussion-only Claude turns', async () => {
+    const root = join(tmpdir(), `qa-claude-backfill-${Date.now()}`)
+    const claudeProject = join(root, 'claude', 'projects', '-Users-litianyu-code-demo')
+    await mkdir(claudeProject, { recursive: true })
+    await writeFile(
+      join(claudeProject, 'session.jsonl'),
+      [
+        JSON.stringify({
+          type: 'user',
+          timestamp: '2026-06-16T03:00:00.000Z',
+          sessionId: 'claude-session',
+          cwd: '/Users/litianyu/code/other-project',
+          message: { content: '修复优惠券组件的类型错误' },
+        }),
+        JSON.stringify({
+          type: 'assistant',
+          timestamp: '2026-06-16T03:00:10.000Z',
+          sessionId: 'claude-session',
+          message: {
+            content: [
+              { type: 'text', text: '已修复优惠券组件类型错误并补充测试。' },
+              { type: 'tool_use', name: 'Write', input: { file_path: '/Users/litianyu/code/demo/src/coupon.ts' } },
+            ],
+            usage: { input_tokens: 10, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 5 },
+          },
+        }),
+        JSON.stringify({
+          type: 'user',
+          timestamp: '2026-06-16T03:01:00.000Z',
+          sessionId: 'claude-session',
+          cwd: '/Users/litianyu/code/other-project',
+          message: { content: '这个方案的架构权衡是什么' },
+        }),
+        JSON.stringify({
+          type: 'assistant',
+          timestamp: '2026-06-16T03:01:10.000Z',
+          sessionId: 'claude-session',
+          message: {
+            content: [{ type: 'text', text: '技术决策：优惠券校验收敛到 hooks 层，避免重复实现。' }],
+            usage: { input_tokens: 12, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 6 },
+          },
+        }),
+      ].join('\n'),
+      'utf8',
+    )
+
+    const result = await refreshQaRecords(makeConfig(root), '2026-06-16', {
+      codexRoot: join(root, 'codex'),
+      claudeRoot: join(root, 'claude'),
+    })
+
+    expect(result.records).toHaveLength(2)
+    // 纯讨论轮次（无自身修改）继承会话级修改路径，归属仍基于会话实际改了什么
+    for (const record of result.records) {
+      expect(record.modifiedPaths).toEqual(['/Users/litianyu/code/demo/src/coupon.ts'])
+    }
+  })
+
   test('refreshes Claude user question with multiple assistant messages as one record', async () => {
     const root = join(tmpdir(), `qa-claude-${Date.now()}`)
     const claudeProject = join(root, 'claude', 'projects', '-Users-litianyu-code-demo')
@@ -88,6 +162,7 @@ describe('qaRecords', () => {
           type: 'user',
           timestamp: '2026-06-16T03:00:00.000Z',
           sessionId: 'claude-session',
+          cwd: '/Users/litianyu/code/demo',
           message: { content: '帮我优化日报 token 记录功能' },
         }),
         JSON.stringify({
@@ -95,7 +170,11 @@ describe('qaRecords', () => {
           timestamp: '2026-06-16T03:00:10.000Z',
           sessionId: 'claude-session',
           message: {
-            content: [{ type: 'text', text: '已设计问答级 token 记录方案。' }],
+            content: [
+              { type: 'text', text: '已设计问答级 token 记录方案。' },
+              { type: 'tool_use', name: 'Edit', input: { file_path: '/Users/litianyu/code/demo/src/token.ts' } },
+              { type: 'tool_use', name: 'Read', input: { file_path: '/Users/litianyu/code/other/readme.md' } },
+            ],
             usage: {
               input_tokens: 10,
               cache_read_input_tokens: 20,
@@ -130,6 +209,9 @@ describe('qaRecords', () => {
     expect(result.records).toHaveLength(1)
     expect(result.records[0]).toMatchObject({
       tool: 'claude-code',
+      cwd: '/Users/litianyu/code/demo',
+      // Read 不算修改，只采集 Edit/Write 类工具的路径
+      modifiedPaths: ['/Users/litianyu/code/demo/src/token.ts'],
       userSummary: '帮我优化日报 token 记录功能',
       assistantSummary: '已设计问答级 token 记录方案。 已补充 API、测试和前端面板。',
       tokenUsage: {
@@ -216,6 +298,8 @@ function makeConfig(root: string): AgentConfig {
     llmProvider: 'openai',
     llmBaseUrl: 'https://api.openai.com/v1',
     llmModel: 'gpt-4.1-mini',
+    llmTimeoutMs: 90_000,
+    aliasesPath: join(root, 'project-aliases.json'),
     authorEmails: [],
     dataDir: join(root, '.data'),
     profileDir: join(root, 'profiles'),

@@ -167,4 +167,39 @@ describe('renderDailyMarkdown', () => {
 
     expect(markdown.indexOf('## important-project')).toBeLessThan(markdown.indexOf('## routine-project'))
   })
+
+  test('groups work projects before personal projects and suffixes personal headings', () => {
+    const markdown = renderDailyMarkdown({
+      date: '2026-07-03',
+      projectCategories: {
+        'daily-code-agent': 'personal',
+        'bbs-pc-web': 'work',
+      },
+      items: [
+        {
+          project: 'daily-code-agent',
+          text: 'x',
+          progress: '日报支持公司/个人分组',
+          requirement: '日报分组',
+          source: 'commit',
+          confidence: 'high',
+          importance: 'high',
+        },
+        {
+          project: 'bbs-pc-web',
+          text: 'x',
+          progress: '列表页样式修复',
+          requirement: '列表样式',
+          source: 'commit',
+          confidence: 'high',
+          importance: 'normal',
+        },
+      ],
+    })
+
+    expect(markdown).toContain('## daily-code-agent（个人）')
+    expect(markdown).toContain('## bbs-pc-web')
+    // 公司项目排在个人项目之前，即使个人项目有重点条目
+    expect(markdown.indexOf('## bbs-pc-web')).toBeLessThan(markdown.indexOf('## daily-code-agent（个人）'))
+  })
 })

@@ -218,7 +218,13 @@ function isNoiseFile(file: string): boolean {
 
 async function git(cwd: string, args: string[]): Promise<{ stdout: string }> {
   try {
-    const { stdout } = await execFileAsync('git', args, { cwd, maxBuffer: 1024 * 1024 * 8 })
+    // core.quotepath=false：git 默认会把含非 ASCII 字符（如中文文件名）的路径输出成
+    // 带双引号的八进制转义（"docs/\346\226\207..."），这样的路径无法直接用于
+    // fs.stat、diff 传参和 +++ b/ 头解析，统一关掉让 git 输出原始 UTF-8 路径。
+    const { stdout } = await execFileAsync('git', ['-c', 'core.quotepath=false', ...args], {
+      cwd,
+      maxBuffer: 1024 * 1024 * 8,
+    })
     return { stdout }
   } catch {
     return { stdout: '' }

@@ -4,10 +4,14 @@ export type Confidence = 'high' | 'medium' | 'low'
 
 export type ProjectKind = 'git' | 'folder'
 
+/** work=公司项目（~/code），personal=个人项目（~/personal），按扫描根目录判定。 */
+export type ProjectCategory = 'work' | 'personal'
+
 export interface ProjectInfo {
   name: string
   path: string
   kind: ProjectKind
+  category: ProjectCategory
   description?: string
   tags?: string[]
 }
@@ -91,6 +95,8 @@ export interface DailyReport {
   /** LLM 汇总未生效、退回规则兜底时为 true，渲染时在报告顶部提示。 */
   degraded?: boolean
   degradedReason?: string
+  /** 项目名 -> 分类；渲染时公司项目在前，个人项目标题加「（个人）」后缀。缺省全按公司处理。 */
+  projectCategories?: Record<string, ProjectCategory>
 }
 
 // ---------------------------------------------------------------------------
@@ -114,6 +120,8 @@ export interface DailyReportRecord {
 export interface ReportRunMetadata {
   date?: string
   projects?: ProjectInfo[]
+  /** 项目名→公司/个人分类，含被排除采集的项目与知识库虚拟项目；旧文件缺失时退回 projects 字段推导。 */
+  projectCategories?: Record<string, ProjectCategory>
   tags?: XlsxCategoryTag[]
   reportTags?: ReportTag[]
   tokenUsage?: DailyTokenUsage
@@ -141,6 +149,10 @@ export interface QaRecord {
   tool: QaTool
   sessionId: string
   sourcePath: string
+  /** 会话工作目录（Claude 记录顶层 cwd / codex session_meta.cwd / opencode session.directory），仅在会话没有实际修改文件时作归属兜底。 */
+  cwd?: string
+  /** 会话实际修改的文件路径（Claude Edit/Write、codex patch_apply_end、opencode edit/write tool），项目归属的第一优先证据。 */
+  modifiedPaths?: string[]
   startedAt: string
   endedAt: string
   userSummary: string
@@ -184,6 +196,10 @@ export interface StatusResponse {
     llmEnabled: boolean
   }
   projects: ProjectInfo[]
+  /** 项目名 → 业务体系（来自 hupu-kb 的 project-aliases.json），卡片体系标签用。 */
+  projectSystems?: Record<string, string>
+  /** 在日报卡片上合并成一个组展示的体系名（体系目录里 mergedInDaily=true 的）。 */
+  mergedSystems?: string[]
   tags: XlsxCategoryTag[]
   reportTags: ReportTag[]
   latestReport: string
@@ -395,6 +411,15 @@ export interface AgentDiscoveryItem {
   readmeSignals: string[]
   analyzedAt?: string
   source: 'github-search' | 'manual'
+  /** 由 dashboard 派生：candidate 超过阈值天数未处理即沉底，不写入本地 store。 */
+  stale?: boolean
+}
+
+/** 一次发现刷新的结果记录，用于展示"上次刷新 / 今日新增"。 */
+export interface DiscoveryRefreshEntry {
+  at: string
+  added: number
+  updated: number
 }
 
 export interface DiscoveryFilters {
@@ -407,8 +432,10 @@ export interface AgentDiscoveryDashboard {
   updatedAt?: string
   items: AgentDiscoveryItem[]
   filters: DiscoveryFilters
+  refreshHistory: DiscoveryRefreshEntry[]
   stats: {
     total: number
+    candidate: number
     saved: number
     portable: number
     absorbed: number

@@ -3,6 +3,7 @@ import { mkdir, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
+import { format } from 'date-fns'
 import { describe, expect, test } from 'vitest'
 import { collectGitWork, shouldCollectUncommitted, summarizeDiffForEvidence } from './gitCollect'
 import type { AgentConfig } from './config'
@@ -21,12 +22,61 @@ describe('collectGitWork', () => {
     await commit(root, 'other.txt', 'other', 'feat: 鸿蒙', 'fanbangwu@hupu.com', 'fanbangwu')
 
     const items = await collectGitWork(
-      { name: 'demo', path: root, kind: 'git' },
+      { name: 'demo', path: root, kind: 'git', category: 'work' },
       '2026-06-04',
       { authorEmails: ['litianyu@hupu.com'] } as AgentConfig,
     )
 
     expect(items.map((item) => item.text)).toEqual(['完成内容标注入口'])
+  })
+
+  test('keeps non-ascii commit file paths unescaped despite core.quotepath', async () => {
+    const root = join(tmpdir(), `daily-code-agent-git-quotepath-${Date.now()}`)
+    await mkdir(join(root, 'docs'), { recursive: true })
+    await execFileAsync('git', ['init'], { cwd: root })
+    await execFileAsync('git', ['config', 'user.email', 'litianyu@hupu.com'], { cwd: root })
+    await execFileAsync('git', ['config', 'user.name', '李天宇'], { cwd: root })
+    await execFileAsync('git', ['config', 'core.quotepath', 'true'], { cwd: root })
+
+    await commit(root, 'docs/文档.md', 'doc', 'docs: 补充中文文档', 'litianyu@hupu.com', '李天宇')
+
+    const items = await collectGitWork(
+      { name: 'demo', path: root, kind: 'git', category: 'work' },
+      '2026-06-04',
+      { authorEmails: ['litianyu@hupu.com'] } as AgentConfig,
+    )
+
+    expect(items).toHaveLength(1)
+    expect(items[0].files).toEqual(['docs/文档.md'])
+    expect(items[0].module).toBe('docs')
+  })
+
+  test('keeps non-ascii uncommitted file paths unescaped despite core.quotepath', async () => {
+    const root = join(tmpdir(), `daily-code-agent-git-quotepath-diff-${Date.now()}`)
+    await mkdir(join(root, 'docs'), { recursive: true })
+    await execFileAsync('git', ['init'], { cwd: root })
+    await execFileAsync('git', ['config', 'user.email', 'litianyu@hupu.com'], { cwd: root })
+    await execFileAsync('git', ['config', 'user.name', '李天宇'], { cwd: root })
+    await execFileAsync('git', ['config', 'core.quotepath', 'true'], { cwd: root })
+
+    await commit(root, 'docs/文档.md', 'v1', 'docs: 初始文档', 'litianyu@hupu.com', '李天宇')
+    await writeFile(join(root, 'docs/文档.md'), 'v2 新增一行')
+
+    const today = format(new Date(), 'yyyy-MM-dd')
+    const items = await collectGitWork(
+      { name: 'demo', path: root, kind: 'git', category: 'work' },
+      today,
+      {
+        authorEmails: ['litianyu@hupu.com'],
+        timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+      } as AgentConfig,
+    )
+
+    const uncommitted = items.filter((item) => item.source === 'uncommitted_diff')
+    expect(uncommitted).toHaveLength(1)
+    expect(uncommitted[0].files).toEqual(['docs/文档.md'])
+    expect(uncommitted[0].module).toBe('docs')
+    expect(uncommitted[0].evidence?.[0]).toContain('docs/文档.md')
   })
 
   test('only includes uncommitted work for the current day', () => {

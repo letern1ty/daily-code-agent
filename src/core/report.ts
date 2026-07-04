@@ -1,4 +1,5 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { format } from 'date-fns'
 import type { AgentConfig } from './config'
@@ -6,13 +7,14 @@ import { collectCodingToolTokenUsage, getTodayInTimezone } from './codingTokenUs
 import { discoverProjects } from './discoverProjects'
 import { collectGitWork } from './gitCollect'
 import { createProjectProfiles } from './profiles'
+import { refreshMonthlyProjectStats } from './projectStats'
 import { getQaRecords, refreshQaRecords } from './qaRecords'
 import { listDailyReports } from './reportHistory'
 import { renderDailyMarkdown } from './renderMarkdown'
 import { collectSnapshotWork } from './snapshotCollect'
 import { isWeekend } from './schedule'
 import { summarizeWorkItems } from './summarize'
-import type { DailyTokenUsage, ProjectInfo, ReportTag, TokenUsage, WorkItem, XlsxCategoryTag } from './types'
+import type { DailyTokenUsage, ProjectCategory, ProjectInfo, ReportTag, TokenUsage, WorkItem, XlsxCategoryTag } from './types'
 import { extractXlsxTags } from './xlsxTags'
 
 export interface AgentRunResult {
@@ -46,9 +48,10 @@ export async function runDailyReport(config: AgentConfig, date = format(new Date
     }
   }
 
-  const projects = (await discoverProjects(config.scanRoot)).filter(
-    (project) => !config.excludedProjects.includes(project.name),
-  )
+  // allProjects 是未过滤全集：excludedProjects 只是不采集它们的 git 改动，
+  // QA 归属与公司/个人分类仍需要认识它们（否则 daily-code-agent 会丢「（个人）」标记）。
+  const allProjects = await discoverProjects(config.scanRoot)
+  const projects = allProjects.filter((project) => !config.excludedProjects.includes(project.name))
   const tags = await loadOrExtractTags(config)
   const profiledProjects = await createProjectProfiles(projects, config.profileDir, tags)
   const rawItems = (
@@ -59,11 +62,15 @@ export async function runDailyReport(config: AgentConfig, date = format(new Date
       ]),
     )
   ).flat()
+  const scanRoots = config.scanRoot
+    .split(',')
+    .map((root) => root.trim())
+    .filter(Boolean)
   const qaRecords = await refreshQaRecords(config, date)
   const qaItems = qaRecords.records
     .filter((record) => record.includedInReport)
     .flatMap((record) => {
-      const item = toQaWorkItem(record)
+      const item = toQaWorkItem(record, allProjects, scanRoots)
       return item ? [item] : []
     })
   const { items, reportTags, tokenUsage: summaryTokenUsage, degraded, degradedReason } = await summarizeWorkItems(
@@ -95,13 +102,28 @@ export async function runDailyReport(config: AgentConfig, date = format(new Date
     }
   }
 
-  const markdown = renderDailyMarkdown({ date, tags: reportTags, items, degraded, degradedReason })
+  // 分类映射基于未过滤全集 + 知识库虚拟项目，被排除采集的项目（daily-code-agent）也能正确标「（个人）」。
+  const projectCategories: Record<string, ProjectCategory> = {
+    ...Object.fromEntries(allProjects.map((project) => [project.name, project.category])),
+    [KB_PROJECT_NAME]: 'personal',
+  }
+  const markdown = renderDailyMarkdown({ date, tags: reportTags, items, degraded, degradedReason, projectCategories })
   await writeFile(reportPath, markdown, 'utf8')
   await writeFile(
     join(config.dataDir, 'runs', `${date}.json`),
-    JSON.stringify({ date, projects: profiledProjects, tags, reportTags, tokenUsage, summaryTokenUsage, rawItems, items }, null, 2),
+    JSON.stringify(
+      { date, projects: profiledProjects, projectCategories, tags, reportTags, tokenUsage, summaryTokenUsage, rawItems, items },
+      null,
+      2,
+    ),
     'utf8',
   )
+  // 日报落盘后顺带刷新当月项目投入统计，统计失败不影响日报本身。
+  try {
+    await refreshMonthlyProjectStats(config, date)
+  } catch (error) {
+    console.warn('[daily-code-agent] refreshMonthlyProjectStats failed:', error instanceof Error ? error.message : error)
+  }
 
   return { date, projects: profiledProjects, tags, reportTags, tokenUsage, summaryTokenUsage, items, markdown, reportPath }
 }
@@ -206,13 +228,17 @@ export async function readLatestReportTags(config: AgentConfig): Promise<ReportT
 
 export { listDailyReports }
 
-function toQaWorkItem(record: Awaited<ReturnType<typeof getQaRecords>>['records'][number]): WorkItem | null {
+function toQaWorkItem(
+  record: Awaited<ReturnType<typeof getQaRecords>>['records'][number],
+  projects: ProjectInfo[],
+  scanRoots: string[],
+): WorkItem | null {
   const progress = sanitizeQaProgress(record.assistantSummary)
   if (!progress) {
     return null
   }
   return {
-    project: record.tool,
+    project: resolveQaProject(record, projects, scanRoots) ?? record.tool,
     text: progress,
     source: 'qa',
     confidence: record.usefulness === 'useful' ? 'medium' : 'low',
@@ -221,6 +247,119 @@ function toQaWorkItem(record: Awaited<ReturnType<typeof getQaRecords>>['records'
     progress,
     evidence: record.evidence,
   }
+}
+
+// 会话可能开在扫描根目录本身（~/code）或项目无关目录（~ / ~/.claude 等），这类 cwd 不能当项目名。
+const QA_PROJECT_BASENAME_BLOCKLIST = new Set(['code', 'personal', 'litianyu', 'documents', 'desktop', 'downloads'])
+
+/**
+ * 问答条目的项目归属，按证据强度取信：
+ * 1. 会话实际修改过的文件路径 → 按项目多数投票（改了哪个项目的代码就算哪个项目的工作）；
+ * 2. 改了文件但没有一个落在已知项目里（如知识库、Obsidian）→ 不能赖给 cwd 所在项目，返回 undefined 由调用方兜底工具名；
+ * 3. 完全没改文件的纯讨论会话 → 用 cwd 归属兜底。
+ */
+export function resolveQaProject(
+  record: { cwd?: string; modifiedPaths?: string[] },
+  projects: ProjectInfo[],
+  scanRoots: string[] = [],
+): string | undefined {
+  const modifiedPaths = record.modifiedPaths ?? []
+  if (modifiedPaths.length) {
+    return dominantProjectFromPaths(modifiedPaths, projects, scanRoots, record.cwd)
+  }
+  return resolveProjectFromCwd(record.cwd, projects)
+}
+
+function dominantProjectFromPaths(
+  paths: string[],
+  projects: ProjectInfo[],
+  scanRoots: string[],
+  cwd: string | undefined,
+): string | undefined {
+  const votes = new Map<string, number>()
+  for (const rawPath of paths) {
+    const path = rawPath.startsWith('/') ? rawPath : cwd ? join(cwd, rawPath) : undefined
+    if (!path) {
+      continue
+    }
+    const project = projectFromPath(path, projects, scanRoots)
+    if (project) {
+      votes.set(project, (votes.get(project) ?? 0) + 1)
+    }
+  }
+  let winner: string | undefined
+  let best = 0
+  for (const [project, count] of votes) {
+    if (count > best) {
+      winner = project
+      best = count
+    }
+  }
+  return winner
+}
+
+/** 个人知识库虚拟项目：~/.hupu-kb 与 Obsidian vault 的改动不属于代码项目，统一归到这个名字（个人）。 */
+export const KB_PROJECT_NAME = 'hupu-kb'
+const KB_ROOT = join(homedir(), '.hupu-kb')
+const OBSIDIAN_ROOT = join(homedir(), 'Documents/Obsidian Vault')
+
+/** 项目归属优先级：已发现项目路径前缀 → 扫描根一级子目录名 → ~/.hupu-kb 归 hupu-kb → Obsidian 文件按「项目名-」前缀归属（vault 命名约定），匹配不上算知识库维护。 */
+function projectFromPath(path: string, projects: ProjectInfo[], scanRoots: string[]): string | undefined {
+  const matched = projects.find((project) => path === project.path || path.startsWith(`${project.path}/`))
+  if (matched) {
+    return matched.name
+  }
+  for (const root of scanRoots) {
+    const normalizedRoot = root.replace(/\/+$/, '')
+    if (path.startsWith(`${normalizedRoot}/`)) {
+      const name = path.slice(normalizedRoot.length + 1).split('/')[0]
+      // 带点的段大概率是扫描根下的散落文件（如 project-directory.md），不是项目目录；
+      // 真项目目录即使带点（go-stock.gitee）也已被 discoverProjects 收录、走上面的前缀匹配。
+      if (name && !name.includes('.')) {
+        return name
+      }
+    }
+  }
+  if (path === KB_ROOT || path.startsWith(`${KB_ROOT}/`)) {
+    return KB_PROJECT_NAME
+  }
+  if (path.startsWith(`${OBSIDIAN_ROOT}/`)) {
+    return obsidianProjectFromFilename(path, projects) ?? KB_PROJECT_NAME
+  }
+  return undefined
+}
+
+/** vault 约定：跨项目文档以「项目名-」开头（如 colorbox-ai-hub-写码Agent方案.md）；按已知项目名最长优先匹配。 */
+function obsidianProjectFromFilename(path: string, projects: ProjectInfo[]): string | undefined {
+  const filename = path.split('/').pop() ?? ''
+  const candidates = projects
+    .filter((project) => filename.startsWith(`${project.name}-`))
+    .sort((a, b) => b.name.length - a.name.length)
+  return candidates[0]?.name
+}
+
+function resolveProjectFromCwd(cwd: string | undefined, projects: ProjectInfo[]): string | undefined {
+  if (!cwd) {
+    return undefined
+  }
+  const normalized = cwd.replace(/\/+$/, '')
+  const matched = projects.find((project) => normalized === project.path || normalized.startsWith(`${project.path}/`))
+  if (matched) {
+    return matched.name
+  }
+  // 会话直接开在知识库目录里（~/.hupu-kb / Obsidian vault）也算知识库工作
+  if (normalized === KB_ROOT || normalized.startsWith(`${KB_ROOT}/`) || normalized === OBSIDIAN_ROOT || normalized.startsWith(`${OBSIDIAN_ROOT}/`)) {
+    return KB_PROJECT_NAME
+  }
+  // 隐藏目录内部的会话（如 ~/.claude/skills）不是项目工作区，basename 不可信
+  if (normalized.includes('/.')) {
+    return undefined
+  }
+  const base = normalized.split('/').filter(Boolean).pop()
+  if (!base || QA_PROJECT_BASENAME_BLOCKLIST.has(base.toLowerCase())) {
+    return undefined
+  }
+  return base
 }
 
 const QA_CONVERSATIONAL_PREFIX =

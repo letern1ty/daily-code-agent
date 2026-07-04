@@ -13,7 +13,7 @@ describe('collectSnapshotWork', () => {
     await writeFile(join(projectPath, 'src.ts'), 'demo')
     await utimes(join(projectPath, 'src.ts'), new Date('2026-06-04T10:00:00+08:00'), new Date('2026-06-04T10:00:00+08:00'))
 
-    const items = await collectSnapshotWork({ name: 'plain-app', path: projectPath, kind: 'folder' }, dataDir, '2026-06-03')
+    const items = await collectSnapshotWork({ name: 'plain-app', path: projectPath, kind: 'folder', category: 'work' }, dataDir, '2026-06-03')
 
     expect(items).toEqual([])
   })

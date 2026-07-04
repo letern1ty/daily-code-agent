@@ -1,19 +1,27 @@
-import type { DailyReport, WorkItem } from './types'
+import type { DailyReport, ProjectCategory, WorkItem } from './types'
 
 const CODE_SOURCES = new Set<WorkItem['source']>(['commit', 'uncommitted_diff', 'snapshot_diff'])
 
+/** 个人项目在日报标题里的后缀标记，前端 parseDailyReport 依赖它识别分类。 */
+export const PERSONAL_HEADING_SUFFIX = '（个人）'
+
 // 顶层按项目分组（对应前端 App.tsx 里 parseDailyReport 一直期望的 `## project` -> `### 模块` 结构）；
 // 今日重点用标题前缀标出来，而不是另起一层，这样同一个项目当天的事不会被拆到两个不相关的区块里。
+// 公司项目排在个人项目前面，个人项目标题带「（个人）」后缀，两类内部仍保持重点优先的顺序。
 export function renderDailyMarkdown(report: DailyReport): string {
   const projectGroups = groupByProject(report.items)
-  const projectOrder = orderProjects(projectGroups)
+  const categoryOf = (project: string): ProjectCategory => report.projectCategories?.[project] ?? 'work'
+  const projectOrder = orderProjects(projectGroups).sort(
+    (a, b) => (categoryOf(a) === 'personal' ? 1 : 0) - (categoryOf(b) === 'personal' ? 1 : 0),
+  )
 
   const sections = projectOrder.map((project) => {
     const requirementGroups = groupByRequirement(projectGroups[project])
     const body = orderRequirements(requirementGroups)
       .map(([requirement, items]) => renderRequirementSection(requirement, items))
       .join('\n\n')
-    return `## ${project}\n\n${body}`
+    const heading = categoryOf(project) === 'personal' ? `${project}${PERSONAL_HEADING_SUFFIX}` : project
+    return `## ${heading}\n\n${body}`
   })
 
   const heading = report.degraded

@@ -18,12 +18,21 @@ const IMPORTANCE_RULE =
 
 const REPORT_TAGS_RULE = 'reportTags 从候选 tags 选 1-6 个，reason 说明匹配依据。'
 
+const REQUIREMENT_NAMING_RULE = [
+  'requirement 命名规则（6-16 中文字符）：',
+  '① "对象+动作"结构，必须带具体业务对象（页面/组件/功能/模块名），如"专家卡片玩法筛选"、"优惠券终端快捷全选"；',
+  '② 禁止无对象的空泛标题（"项目配置优化"、"功能完善"、"样式调整"、"问题修复"都不合格），"优化/完善/调整/修复/改造"前面必须挂具体对象；',
+  '③ 同一 project 内多条 requirement 含义不得相近或互相包含（如"前瞻页面优化"与"前瞻页功能完善"必须合并成一条）；',
+  '④ 按"一个月后回看还能想起做了什么"的标准起名，宁可具体不要笼统。',
+].join('')
+
 // 代码改动和 QA 记录量级差异很大（QA 常见几十条、代码常见个位数），共用一个 items 预算时
 // QA 会把代码改动挤出输出之外；因此拆成两条独立的汇总通道（各自的 prompt + 独立预算 + 独立
 // LLM 调用），在 summarizeWorkItems 里分别跑、结果直接拼接，代码改动不会再被 QA 挤没。
 const CODE_SYSTEM_PROMPT = [
   '你是研发日报助手，把代码变更整理成开发者自己回顾的需求进度日报。输出纯 JSON：{"items":[{"requirement":"","progress":"","produced":"","project":"","module":"","importance":"high|normal"}],"reportTags":[{"id":"","label":"","group":"","reason":"","confidence":"high|medium|low"}]}。',
-  'requirement 是需求名（6-16 中文字符）。progress 是语义化人能读的进度（25-80 字，说明做到哪一步）。produced 是必填字段，产出物（模块/能力/接口/组件，顿号分隔），从 evidence 文件路径提炼模块名，无产出时填空字符串。project/module 用于追溯来源。',
+  'requirement 是需求名。progress 是语义化人能读的进度（25-80 字，说明做到哪一步）。produced 是必填字段，产出物（模块/能力/接口/组件，顿号分隔），从 evidence 文件路径提炼模块名，无产出时填空字符串。project/module 用于追溯来源。',
+  REQUIREMENT_NAMING_RULE,
   '核心规则：严禁把 text 或 evidence 原文直接当 progress。text 是低信息占位符，必须从 evidence 重新生成语义化进度。',
   '未提交 diff 的 evidence 是"文件路径: 代码行"格式，必须重写成"做了什么"。例如 "src/index.ts: import somRegister; somRegister(server);" → "接入活动中心 som 模块注册"。',
   '如果 evidence 内容太薄（比如只有文件名、没有具体代码行），无法判断具体做了什么，禁止直接复读 text 里"未提交改动涉及 N 个文件"这种占位句式；改为从文件路径归纳出改动方向（比如"调整 hooks 层多个文件的状态逻辑"），并如实反映信息有限，不能编造没有依据的细节。',
@@ -41,20 +50,19 @@ const CODE_SYSTEM_PROMPT = [
 
 const QA_SYSTEM_PROMPT = [
   '你是研发日报助手，把研发问答讨论整理成开发者自己回顾的结论条目。输出纯 JSON：{"items":[{"requirement":"","progress":"","produced":"","project":"","module":"问答记录","importance":"high|normal"}],"reportTags":[{"id":"","label":"","group":"","reason":"","confidence":"high|medium|low"}]}。',
-  'requirement 是结论名（6-16 中文字符）。progress 是语义化人能读的结论（25-80 字）。produced 是产出物（方案/结论名，顿号分隔），无产出时填空字符串。project 填工具名（如 claude-code/codex/opencode）。',
+  'requirement 是结论名。progress 是语义化人能读的结论（25-80 字）。produced 是产出物（方案/结论名，顿号分隔），无产出时填空字符串。project 必须原样保留输入 item 的 project 字段（已按会话目录归属到真实项目），严禁改写成工具名或其他项目。',
+  REQUIREMENT_NAMING_RULE,
   '核心规则：evidence 是对话片段，必须提炼成结论决策，丢弃"我/你/刚才/收到/可以/有什么/让我"等对话语气和 markdown 表格；无法提炼成结论的问答条目直接跳过不输出。',
-  '不同主题的结论必须拆成不同的 items，一条 progress 只能讲一件事，禁止把好几个不相关的结论用顿号/逗号硬揉成一句长话。',
+  '不同主题的结论必须拆成不同的 items，一条 progress 只能讲一件事，禁止把好几个不相关的结论用顿号/逗号硬揉成一句长话。合并结论时只能合并 project 相同的 items。',
   IMPORTANCE_RULE,
   '合并同主题结论，items 总数控制在 5 条以内，优先保留信息量大、决策性强的结论；不写概览/风险话术；只能根据输入事实总结不得虚构。',
   REPORT_TAGS_RULE,
   '',
   '转换示例：',
-  '输入 items：[{"project":"claude-code","text":"有什么我可以帮你的吗，路径不对","source":"qa","evidence":["html2canvas 没有被引入到 odyssey-reborn，需要用动态 import 加类型声明，修复 4 个类型错误"]}]',
-  '输出 items：[{"requirement":"html2canvas 类型声明修复","progress":"确定 odyssey-reborn 需动态 import html2canvas 并补类型声明以修复类型错误","produced":"类型错误修复方案（动态 import + 类型声明）","project":"claude-code","module":"问答记录","importance":"normal"}]',
+  '输入 items：[{"project":"odyssey-reborn","text":"有什么我可以帮你的吗，路径不对","source":"qa","evidence":["html2canvas 没有被引入到 odyssey-reborn，需要用动态 import 加类型声明，修复 4 个类型错误"]}]',
+  '输出 items：[{"requirement":"html2canvas 类型声明修复","progress":"确定 odyssey-reborn 需动态 import html2canvas 并补类型声明以修复类型错误","produced":"类型错误修复方案（动态 import + 类型声明）","project":"odyssey-reborn","module":"问答记录","importance":"normal"}]',
 ].join('\n')
 
-// 真实日报 payload 较大且使用推理模型（如 glm-4.6），15s 远不够，必然超时回退到规则兜底。
-const SUMMARY_TIMEOUT_MS = 90_000
 // 控制 payload 体积，避免动辄 5w+ token 拖慢/拖垮单次汇总。
 const MAX_TAGS_IN_PAYLOAD = 30
 const MAX_EVIDENCE_PER_ITEM = 3
@@ -125,8 +133,8 @@ async function summarizePass(
           { role: 'user', content: JSON.stringify(requestPayload) },
         ],
       }),
-      SUMMARY_TIMEOUT_MS,
-      `summary model timeout after ${SUMMARY_TIMEOUT_MS}ms`,
+      config.llmTimeoutMs,
+      `summary model timeout after ${config.llmTimeoutMs}ms`,
     )
     const content = response.choices[0]?.message.content ?? '{"items":[],"reportTags":[]}'
     const parsed = parseSummaryJson(content) as {
@@ -153,7 +161,7 @@ async function summarizePass(
             module: item.module ?? (options.defaultSource === 'qa' ? '问答记录' : undefined),
             requirement: item.requirement,
             progress: item.progress ?? item.text,
-            produced: item.produced,
+            produced: normalizeProduced(item.produced),
             importance: normalizeImportance(item.importance),
           })),
       ),
@@ -481,6 +489,19 @@ function inferProduced(items: WorkItem[]): string | undefined {
   return filesToProduced(items.flatMap((item) => item.files ?? []))
 }
 
+// produced 的杂质来源有两类：模型 JSON 偶尔带首尾引号等标点；git 对非 ASCII 路径的
+// quotepath 转义让顶层目录名变成 `"docs`，与 `docs` 在 Set 里算两个值。统一在这里
+// 按「、」拆分、剥掉每段首尾的引号类标点、去空去重后再拼回。
+const PRODUCED_EDGE_JUNK = /^[\s"'`“”‘’「」『』，,、。;；:：]+|[\s"'`“”‘’「」『』，,、。;；:：]+$/g
+
+export function normalizeProduced(value: string | undefined): string | undefined {
+  if (!value) {
+    return undefined
+  }
+  const parts = uniqueValues(value.split('、').map((part) => part.replace(PRODUCED_EDGE_JUNK, '')))
+  return parts.length ? parts.join('、') : undefined
+}
+
 function filesToProduced(files: string[]): string | undefined {
   if (!files.length) {
     return undefined
@@ -496,7 +517,7 @@ function filesToProduced(files: string[]): string | undefined {
         .filter((part): part is string => Boolean(part)),
     ),
   ).slice(0, 5)
-  return modules.length ? modules.join('、') : undefined
+  return modules.length ? normalizeProduced(modules.join('、')) : undefined
 }
 
 function enrichProduced(items: WorkItem[], originalItems: WorkItem[]): WorkItem[] {

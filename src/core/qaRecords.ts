@@ -23,12 +23,16 @@ interface JsonRecord {
   type?: string
   timestamp?: string
   sessionId?: string
+  cwd?: string
   payload?: {
     type?: string
     role?: string
     content?: unknown
     text?: string
     message?: string
+    cwd?: string
+    success?: boolean
+    changes?: Record<string, unknown>
     info?: {
       last_token_usage?: {
         input_tokens?: number
@@ -158,9 +162,25 @@ async function collectCodexQaRecords(
     let latestAssistantAt = ''
     let latestTokenUsage = emptyTokenUsage()
     let latestTokenAt = ''
+    let sessionCwd: string | undefined
+    let modifiedPaths: string[] = []
+    const sessionModifiedPaths: string[] = []
+    const fileStartIndex = records.length
     const sessionId = sourcePath.replace(codexRoot, '').replace(/^\/+/, '')
 
     lines.forEach((line, index) => {
+      if (line.record.type === 'session_meta' && line.record.payload?.cwd) {
+        sessionCwd = line.record.payload.cwd
+      }
+      if (
+        line.record.type === 'event_msg' &&
+        line.record.payload?.type === 'patch_apply_end' &&
+        line.record.payload.success !== false
+      ) {
+        const changed = Object.keys(line.record.payload.changes ?? {})
+        modifiedPaths.push(...changed)
+        sessionModifiedPaths.push(...changed)
+      }
       const assistantText = extractCodexAssistantText(line.record)
       if (assistantText) {
         latestAssistant = assistantText
@@ -183,6 +203,8 @@ async function collectCodexQaRecords(
           tool: 'codex',
           sessionId,
           sourcePath,
+          cwd: sessionCwd,
+          modifiedPaths: dedupePaths(modifiedPaths),
           startedAt: latestAssistantAt || latestTokenAt || endedAt,
           endedAt,
           userSummary: 'Codex 本地日志未可靠还原用户问题',
@@ -193,8 +215,10 @@ async function collectCodexQaRecords(
         })
         latestAssistant = ''
         latestTokenUsage = emptyTokenUsage()
+        modifiedPaths = []
       }
     })
+    backfillSessionModifiedPaths(records, fileStartIndex, sessionModifiedPaths)
   }
   return records
 }
@@ -211,6 +235,8 @@ async function collectClaudeQaRecords(
   const records: QaRecord[] = []
   for (const sourcePath of await listFiles(projectRoot, (path) => path.endsWith('.jsonl'))) {
     const sessionIdFallback = relative(projectRoot, sourcePath)
+    const fileStartIndex = records.length
+    const sessionModifiedPaths: string[] = []
     let current:
       | {
           sessionId: string
@@ -220,6 +246,8 @@ async function collectClaudeQaRecords(
           endedAt: string
           tokenUsage: QaTokenUsage
           sourceOffset: number
+          cwd?: string
+          modifiedPaths: string[]
         }
       | undefined
 
@@ -236,6 +264,8 @@ async function collectClaudeQaRecords(
         tool: 'claude-code',
         sessionId: current.sessionId,
         sourcePath,
+        cwd: current.cwd,
+        modifiedPaths: dedupePaths(current.modifiedPaths),
         startedAt: current.startedAt,
         endedAt: current.endedAt,
         userSummary: summarizeText(current.userText),
@@ -260,6 +290,8 @@ async function collectClaudeQaRecords(
           endedAt: record.timestamp ?? '',
           tokenUsage: emptyTokenUsage(),
           sourceOffset: index,
+          cwd: record.cwd,
+          modifiedPaths: [],
         }
         return
       }
@@ -268,13 +300,32 @@ async function collectClaudeQaRecords(
         if (text) {
           current.assistantTexts.push(text)
         }
+        const modified = extractClaudeModifiedPaths(record.message?.content)
+        current.modifiedPaths.push(...modified)
+        sessionModifiedPaths.push(...modified)
         current.endedAt = record.timestamp ?? current.endedAt
+        current.cwd ??= record.cwd
         addTokenUsage(current.tokenUsage, extractClaudeTokenUsage(record))
       }
     })
     flush()
+    backfillSessionModifiedPaths(records, fileStartIndex, sessionModifiedPaths)
   }
   return records
+}
+
+// 长会话里大量轮次是纯讨论（改动发生在其他轮次或通过 Bash 脚本落盘），逐轮看没有修改证据会
+// 错误退回 cwd 归属；把整个会话的修改路径回填给无修改轮次，让归属仍然基于"这个会话实际改了什么"。
+function backfillSessionModifiedPaths(records: QaRecord[], startIndex: number, sessionPaths: string[]): void {
+  const paths = dedupePaths(sessionPaths)
+  if (!paths.length) {
+    return
+  }
+  for (let index = startIndex; index < records.length; index += 1) {
+    if (!records[index].modifiedPaths?.length) {
+      records[index].modifiedPaths = paths
+    }
+  }
 }
 
 async function collectOpencodeQaRecords(
@@ -329,6 +380,23 @@ async function collectOpencodeQaRecords(
     // part 查询失败时仍保留 session 级记录
   }
 
+  const modifiedSql = `SELECT p.session_id AS sid, json_extract(p.data, '$.state.input.filePath') AS path FROM part p WHERE json_extract(p.data, '$.type') = 'tool' AND json_extract(p.data, '$.tool') IN ('edit', 'write', 'patch') AND p.session_id IN (SELECT id FROM session WHERE time_created >= ${startMs} AND time_created < ${endMs})`
+  const modifiedBySession = new Map<string, string[]>()
+  try {
+    const modifiedResult = await execFileAsync('sqlite3', [dbPath, '-json', modifiedSql], { maxBuffer: 1024 * 1024 * 8 })
+    const modifiedRows = JSON.parse(modifiedResult.stdout || '[]') as Array<{ sid: string; path: string | null }>
+    for (const row of modifiedRows) {
+      if (!row.path) {
+        continue
+      }
+      const paths = modifiedBySession.get(row.sid) ?? []
+      paths.push(row.path)
+      modifiedBySession.set(row.sid, paths)
+    }
+  } catch {
+    // 修改路径查询失败时仍保留 session 级记录（归属退回 cwd 兜底）
+  }
+
   const records: QaRecord[] = []
   for (const session of sessionRows) {
     const entry = partsBySession.get(session.id) ?? { user: [], assistant: [] }
@@ -360,6 +428,8 @@ async function collectOpencodeQaRecords(
       tool: 'opencode',
       sessionId: session.id,
       sourcePath: dbPath,
+      cwd: session.directory || undefined,
+      modifiedPaths: dedupePaths(modifiedBySession.get(session.id) ?? []),
       startedAt: new Date(session.time_created).toISOString(),
       endedAt,
       userSummary: summarizeText(userText || session.title || 'opencode 会话'),
@@ -370,6 +440,36 @@ async function collectOpencodeQaRecords(
     })
   }
   return records
+}
+
+/** Claude Code 会写文件的工具；只有这些 tool_use 的 file_path 才算"实际修改"，Read/Bash 等不算。 */
+const CLAUDE_WRITE_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit'])
+
+function extractClaudeModifiedPaths(content: unknown): string[] {
+  if (!Array.isArray(content)) {
+    return []
+  }
+  const paths: string[] = []
+  for (const block of content) {
+    if (!block || typeof block !== 'object') {
+      continue
+    }
+    const record = block as { type?: string; name?: string; input?: { file_path?: string; notebook_path?: string } }
+    if (record.type !== 'tool_use' || !record.name || !CLAUDE_WRITE_TOOLS.has(record.name)) {
+      continue
+    }
+    const path = record.input?.file_path ?? record.input?.notebook_path
+    if (typeof path === 'string' && path) {
+      paths.push(path)
+    }
+  }
+  return paths
+}
+
+const MAX_MODIFIED_PATHS = 50
+
+function dedupePaths(paths: string[]): string[] {
+  return Array.from(new Set(paths.filter(Boolean))).slice(0, MAX_MODIFIED_PATHS)
 }
 
 function extractCodexAssistantText(record: JsonRecord): string {

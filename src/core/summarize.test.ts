@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'vitest'
 import type { AgentConfig } from './config'
-import { summarizeWorkItems } from './summarize'
+import { normalizeProduced, summarizeWorkItems } from './summarize'
 import type { WorkItem } from './types'
 
 describe('summarizeWorkItems', () => {
@@ -239,5 +239,44 @@ describe('summarizeWorkItems', () => {
 
     expect(result.items.some((item) => item.project === 'iceberg')).toBe(true)
     expect(result.items.some((item) => item.project === 'claude-code')).toBe(true)
+  })
+
+  test('produced derived from git quotepath-escaped paths strips stray quotes and dedups modules', async () => {
+    // git 默认 core.quotepath=true，含非 ASCII 字符的路径会输出成 "docs/..." 带引号形态，
+    // 顶层目录名解析出来是 `"docs`，与普通 `docs` 被 Set 当成两个模块（reports/2026-07-01.md 的实际杂质）。
+    const items: WorkItem[] = [
+      {
+        project: 'demo-site',
+        text: '整理站点文档与静态资源',
+        source: 'commit',
+        confidence: 'high',
+        files: ['"docs/需求文档.md"', 'docs/guide.md', 'assets/logo.png', 'components/Button.tsx', 'fonts/inter.woff2'],
+      },
+    ]
+
+    const result = await summarizeWorkItems(items, [], { llmApiKey: undefined } as AgentConfig)
+
+    expect(result.items).toHaveLength(1)
+    expect(result.items[0].produced).toBe('docs、assets、components、fonts')
+  })
+})
+
+describe('normalizeProduced', () => {
+  test('strips stray leading quote and dedups 、-separated segments', () => {
+    expect(normalizeProduced('"docs、docs、assets、components、fonts')).toBe('docs、assets、components、fonts')
+  })
+
+  test('trims per-segment quotes and whitespace, drops empty segments', () => {
+    expect(normalizeProduced('“som 模块注册”、 入口接入 、、')).toBe('som 模块注册、入口接入')
+  })
+
+  test('keeps meaningful parentheses inside segments', () => {
+    expect(normalizeProduced('类型错误修复方案（动态 import + 类型声明）')).toBe('类型错误修复方案（动态 import + 类型声明）')
+  })
+
+  test('returns undefined when nothing survives cleanup', () => {
+    expect(normalizeProduced(undefined)).toBeUndefined()
+    expect(normalizeProduced('')).toBeUndefined()
+    expect(normalizeProduced('"、 、"')).toBeUndefined()
   })
 })

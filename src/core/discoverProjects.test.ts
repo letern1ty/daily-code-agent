@@ -19,4 +19,28 @@ describe('discoverProjects', () => {
     expect(projects.find((project) => project.name === 'git-app')?.kind).toBe('git')
     expect(projects.find((project) => project.name === 'plain-app')?.kind).toBe('folder')
   })
+
+  test('skips hidden directories like .claude', async () => {
+    const root = join(tmpdir(), `daily-code-agent-hidden-${Date.now()}`)
+    await mkdir(join(root, '.claude'), { recursive: true })
+    await mkdir(join(root, 'real-app'), { recursive: true })
+
+    const projects = await discoverProjects(root)
+
+    expect(projects.map((project) => project.name)).toEqual(['real-app'])
+  })
+
+  test('supports comma-separated roots and categorizes by root name', async () => {
+    const base = join(tmpdir(), `daily-code-agent-roots-${Date.now()}`)
+    const workRoot = join(base, 'code')
+    const personalRoot = join(base, 'personal')
+    await mkdir(join(workRoot, 'company-app'), { recursive: true })
+    await mkdir(join(personalRoot, 'side-app'), { recursive: true })
+
+    const projects = await discoverProjects(`${workRoot},${personalRoot}`)
+
+    expect(projects.map((project) => project.name)).toEqual(['company-app', 'side-app'])
+    expect(projects.find((project) => project.name === 'company-app')?.category).toBe('work')
+    expect(projects.find((project) => project.name === 'side-app')?.category).toBe('personal')
+  })
 })
