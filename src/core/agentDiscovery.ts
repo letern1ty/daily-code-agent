@@ -7,6 +7,7 @@ import type {
   AgentDiscoveryItem,
   DiscoveryAction,
   DiscoveryKind,
+  DiscoveryRefreshEntry,
   DiscoverySkillDraft,
   DiscoveryStatus,
   DiscoveryValidity,
@@ -18,6 +19,7 @@ export type {
   DiscoveryAction,
   DiscoveryFilters,
   DiscoveryKind,
+  DiscoveryRefreshEntry,
   DiscoverySkillDraft,
   DiscoveryStatus,
   DiscoveryValidity,
@@ -26,9 +28,10 @@ export type {
 export interface AgentDiscoveryStore {
   updatedAt?: string
   items: AgentDiscoveryItem[]
+  refreshHistory?: DiscoveryRefreshEntry[]
 }
 
-interface GitHubRepo {
+export interface GitHubRepo {
   id: number
   name: string
   full_name: string
@@ -68,18 +71,52 @@ const DISCOVERY_QUERIES = [
 const STRONG_AGENT_RE = /\b(ai[- ]?agent|agentic|coding[- ]?agent|multi[- ]?agent|superagent|tool[- ]?use|function[- ]?calling|mcp|skill|workflow|orchestration|sandbox|memory|eval|observability)\b/i
 const WEAK_DIRECTORY_RE = /\b(awesome|guide|interview|course|tutorial|roadmap|collection|list)\b/i
 const DISCOVERY_RESEARCH_LIMIT = 24
+/** candidate 进池超过该天数仍无人工操作即视为沉底（隐藏，不删除）。 */
+export const CANDIDATE_STALE_DAYS = 14
+const REFRESH_HISTORY_LIMIT = 30
+/** 人工沉淀状态：刷新时只更新仓库元数据，不覆盖已有研究判断。 */
+const CURATED_STATUSES: DiscoveryStatus[] = ['saved', 'portable', 'absorbed']
+
+export function isCuratedDiscovery(item: AgentDiscoveryItem): boolean {
+  return CURATED_STATUSES.includes(item.status)
+}
+
+export function isStaleCandidate(item: AgentDiscoveryItem, now: number): boolean {
+  if (item.status !== 'candidate') {
+    return false
+  }
+  return now - new Date(item.discoveredAt).getTime() > CANDIDATE_STALE_DAYS * 86_400_000
+}
+
+export function mergeCuratedDiscovery(existing: AgentDiscoveryItem, repo: GitHubRepo, updatedAt: string): AgentDiscoveryItem {
+  return {
+    ...existing,
+    stars: repo.stargazers_count,
+    forks: repo.forks_count,
+    openIssues: repo.open_issues_count,
+    language: repo.language ?? existing.language,
+    license: repo.license?.spdx_id ?? existing.license,
+    topics: repo.topics ?? existing.topics,
+    pushedAt: repo.pushed_at ?? existing.pushedAt,
+    updatedAt,
+  }
+}
 
 export async function getAgentDiscoveryDashboard(config: AgentConfig): Promise<AgentDiscoveryDashboard> {
   const store = await readStore(config)
+  const now = Date.now()
+  const items = sortItems(store.items).map((item) => ({ ...item, stale: isStaleCandidate(item, now) }))
   return {
     updatedAt: store.updatedAt,
-    items: sortItems(store.items),
+    items,
     filters: {
       statuses: ['candidate', 'saved', 'researching', 'portable', 'absorbed', 'ignored'],
       kinds: ['agent-framework', 'skill-workflow', 'tool-use', 'agent-product', 'infra', 'learning'],
     },
+    refreshHistory: (store.refreshHistory ?? []).slice(-10),
     stats: {
       total: store.items.length,
+      candidate: items.filter((item) => item.status === 'candidate' && !item.stale).length,
       saved: store.items.filter((item) => item.status === 'saved').length,
       portable: store.items.filter((item) => item.status === 'portable').length,
       absorbed: store.items.filter((item) => item.status === 'absorbed').length,
@@ -94,10 +131,24 @@ export async function refreshAgentDiscoveries(config: AgentConfig): Promise<Agen
   const existing = new Map(store.items.map((item) => [item.fullName.toLowerCase(), item]))
   const discoveredAt = new Date().toISOString()
 
+  let added = 0
+  let updated = 0
+  for (const repo of repos) {
+    if (existing.has(repo.full_name.toLowerCase())) {
+      updated += 1
+    } else {
+      added += 1
+    }
+  }
+
   const researchedItems = await Promise.all(
     repos.slice(0, DISCOVERY_RESEARCH_LIMIT).map(async (repo) => {
+      const previous = existing.get(repo.full_name.toLowerCase())
+      if (previous && isCuratedDiscovery(previous)) {
+        return mergeCuratedDiscovery(previous, repo, discoveredAt)
+      }
       const readme = await fetchGitHubReadme(config, repo.full_name)
-      return toDiscoveryItem(repo, existing.get(repo.full_name.toLowerCase()), discoveredAt, 'github-search', readme)
+      return toDiscoveryItem(repo, previous, discoveredAt, 'github-search', readme)
     }),
   )
 
@@ -106,11 +157,16 @@ export async function refreshAgentDiscoveries(config: AgentConfig): Promise<Agen
   }
 
   for (const repo of repos.slice(DISCOVERY_RESEARCH_LIMIT)) {
-    const next = toDiscoveryItem(repo, existing.get(repo.full_name.toLowerCase()), discoveredAt, 'github-search', { text: '', source: 'none' })
+    const previous = existing.get(repo.full_name.toLowerCase())
+    const next =
+      previous && isCuratedDiscovery(previous)
+        ? mergeCuratedDiscovery(previous, repo, discoveredAt)
+        : toDiscoveryItem(repo, previous, discoveredAt, 'github-search', { text: '', source: 'none' })
     existing.set(next.fullName.toLowerCase(), next)
   }
 
-  await writeStore(config, { updatedAt: discoveredAt, items: sortItems(Array.from(existing.values())) })
+  const refreshHistory = [...(store.refreshHistory ?? []), { at: discoveredAt, added, updated }].slice(-REFRESH_HISTORY_LIMIT)
+  await writeStore(config, { updatedAt: discoveredAt, items: sortItems(Array.from(existing.values())), refreshHistory })
   return getAgentDiscoveryDashboard(config)
 }
 
@@ -121,12 +177,19 @@ export async function addManualDiscovery(config: AgentConfig, url: string): Prom
     throw new Error('请输入有效的 GitHub 仓库 URL，例如 https://github.com/owner/repo')
   }
   const repo = await fetchGitHubRepo(config, repoPath)
-  const readme = await fetchGitHubReadme(config, repo.full_name)
   const existing = new Map(store.items.map((item) => [item.fullName.toLowerCase(), item]))
   const discoveredAt = new Date().toISOString()
-  const item = toDiscoveryItem(repo, existing.get(repo.full_name.toLowerCase()), discoveredAt, 'manual', readme)
-  existing.set(item.fullName.toLowerCase(), { ...item, status: item.status === 'candidate' ? 'saved' : item.status })
-  await writeStore(config, { updatedAt: discoveredAt, items: sortItems(Array.from(existing.values())) })
+  const previous = existing.get(repo.full_name.toLowerCase())
+  let item: AgentDiscoveryItem
+  if (previous && isCuratedDiscovery(previous)) {
+    item = mergeCuratedDiscovery(previous, repo, discoveredAt)
+  } else {
+    const readme = await fetchGitHubReadme(config, repo.full_name)
+    const built = toDiscoveryItem(repo, previous, discoveredAt, 'manual', readme)
+    item = { ...built, status: built.status === 'candidate' ? 'saved' : built.status }
+  }
+  existing.set(item.fullName.toLowerCase(), item)
+  await writeStore(config, { ...store, updatedAt: discoveredAt, items: sortItems(Array.from(existing.values())) })
   return getAgentDiscoveryDashboard(config)
 }
 
@@ -137,6 +200,7 @@ export async function updateDiscoveryStatus(
 ): Promise<AgentDiscoveryDashboard> {
   const store = await readStore(config)
   await writeStore(config, {
+    ...store,
     updatedAt: new Date().toISOString(),
     items: store.items.map((item) => (item.id === id ? { ...item, status, updatedAt: new Date().toISOString() } : item)),
   })
@@ -158,6 +222,7 @@ export async function generateDiscoverySkillDraft(config: AgentConfig, id: strin
   await writeFile(outputPath, markdown, 'utf8')
 
   await writeStore(config, {
+    ...store,
     updatedAt: generatedAt,
     items: store.items.map((candidate) =>
       candidate.id === id
