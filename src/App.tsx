@@ -45,6 +45,7 @@ import type {
   KbDashboardData,
   KbOperationEntry,
   KbRecordSummary,
+  ProjectCategory,
   ProjectInfo,
   QaRecordsSummary,
   QaTool,
@@ -58,8 +59,37 @@ type ActiveTab = 'reports' | 'agent' | 'discoveries' | 'knowledge' | 'settings'
 
 type DiscoveryCapability = 'all' | 'tools' | 'workflow' | 'memory' | 'evals' | 'guardrails' | 'coding' | 'product'
 
+/** 发现页双池视图：今日机选（活跃 candidate）、自选库（人工沉淀）、全部。 */
+type DiscoveryPool = 'auto' | 'curated' | 'all'
+
+/** 日报/项目展示范围：全部、公司（work）、个人（personal）。 */
+type ProjectScope = 'all' | ProjectCategory
+
+const PROJECT_SCOPE_LABELS: Record<ProjectScope, string> = { all: '全部', work: '公司', personal: '个人' }
+
+/** QA 归属兜不到真实项目时的工具名桶；这类条目信息量低，不在日报卡片上展示。 */
+const TOOL_FALLBACK_PROJECTS = new Set(['claude-code', 'codex', 'opencode'])
+
+/** 老日报存在「codex、claude-code」这种合并组，各段全是工具名时同样视为工具桶。 */
+function isToolFallbackProject(project: string): boolean {
+  const parts = project
+    .split('、')
+    .map((part) => part.trim())
+    .filter(Boolean)
+  return parts.length > 0 && parts.every((part) => TOOL_FALLBACK_PROJECTS.has(part))
+}
+
+/** 历史日报的归属漏洞会把扫描根下的散落文件（project-directory.md 等）当项目组，卡片上一并隐藏。 */
+const FILE_LIKE_PROJECT_PATTERN = /\.(md|markdown|txt|json|ya?ml|xlsx?|csv)$/i
+
+function isHiddenCardProject(project: string): boolean {
+  return isToolFallbackProject(project) || FILE_LIKE_PROJECT_PATTERN.test(project.trim())
+}
+
 interface ReportProjectSection {
   project: string
+  /** 来自标题「（个人）」后缀；老日报无标记时为 undefined，展示层再用项目列表兜底判定。 */
+  category?: ProjectCategory
   modules: Array<{
     name: string
     body: string
@@ -73,9 +103,16 @@ interface ReportDisplayItem {
   text: string
 }
 
+/** 日卡片内的项目分组：项目名作分组标题，需求条目挂在项目下（先看项目，再看做了什么）。 */
+interface ReportProjectGroup {
+  project: string
+  category: ProjectCategory
+  items: ReportDisplayItem[]
+}
+
 interface ReportCardView {
   dailyReport: DailyReportRecord
-  displayItems: ReportDisplayItem[]
+  groups: ReportProjectGroup[]
   totalItems: number
 }
 
@@ -86,7 +123,6 @@ interface AgentChatMessage {
   sources?: ChatSource[]
 }
 
-const CARD_PREVIEW_ITEM_LIMIT = 2
 const QUICK_QUESTIONS = ['昨天我做了什么', '16号 MasterGo 做了什么', '新闻热度配置', '把昨天标记已确认']
 
 function App() {
@@ -97,6 +133,7 @@ function App() {
   const [discoveryUrl, setDiscoveryUrl] = useState('')
   const [discoveryStatusFilter, setDiscoveryStatusFilter] = useState<DiscoveryStatus | 'all'>('all')
   const [discoveryCapabilityFilter, setDiscoveryCapabilityFilter] = useState<DiscoveryCapability>('all')
+  const [discoveryPool, setDiscoveryPool] = useState<DiscoveryPool>('auto')
   const [selectedDiscovery, setSelectedDiscovery] = useState<AgentDiscoveryItem | null>(null)
   const [discoveryDraft, setDiscoveryDraft] = useState<DiscoverySkillDraft | null>(null)
   const [busy, setBusy] = useState<string | null>(null)
@@ -104,7 +141,6 @@ function App() {
   const [editing, setEditing] = useState<DailyReportRecord | null>(null)
   const [actionResult, setActionResult] = useState<ActionResultView | null>(null)
   const [actionError, setActionError] = useState<string | null>(null)
-  const [expandedReports, setExpandedReports] = useState<Set<string>>(() => new Set())
   const [chatInput, setChatInput] = useState('')
   const [chatMessages, setChatMessages] = useState<AgentChatMessage[]>([
     {
@@ -115,6 +151,7 @@ function App() {
     },
   ])
   const [showAllProjects, setShowAllProjects] = useState(false)
+  const [projectScope, setProjectScope] = useState<ProjectScope>('all')
   const [reportStatuses, setReportStatuses] = useState<Record<string, ReportStatus>>(() => readStoredReportStatuses())
   const [editingRun, setEditingRun] = useState<ReportRunMetadata | null>(null)
   const [activeTab, setActiveTab] = useState<ActiveTab>('reports')
@@ -122,10 +159,18 @@ function App() {
   const [calendarMonth, setCalendarMonth] = useState(() => new Date().getMonth() + 1)
   const [selectedCalendarDate, setSelectedCalendarDate] = useState<string | null>(null)
 
-  const gitCount = useMemo(() => status?.projects.filter((project) => project.kind === 'git').length ?? 0, [status])
+  const projectCategoryByName = useMemo(
+    () => new Map((status?.projects ?? []).map((project) => [project.name, project.category])),
+    [status?.projects],
+  )
+  const scopedProjects = useMemo(
+    () => (status?.projects ?? []).filter((project) => projectScope === 'all' || project.category === projectScope),
+    [status?.projects, projectScope],
+  )
+  const gitCount = useMemo(() => scopedProjects.filter((project) => project.kind === 'git').length, [scopedProjects])
   const folderCount = useMemo(
-    () => status?.projects.filter((project) => project.kind === 'folder').length ?? 0,
-    [status],
+    () => scopedProjects.filter((project) => project.kind === 'folder').length,
+    [scopedProjects],
   )
   const allReportRecords = useMemo<DailyReportRecord[]>(
     () => {
@@ -137,32 +182,53 @@ function App() {
     [status?.reports],
   )
   const reportCardViews = useMemo(() => {
-    const views = buildReportCardViews(allReportRecords)
-    return selectedCalendarDate ? views.filter((view) => view.dailyReport.date === selectedCalendarDate) : views
-  }, [allReportRecords, selectedCalendarDate])
+    const views = buildReportCardViews(
+      allReportRecords,
+      projectScope,
+      projectCategoryByName,
+      status?.projectSystems ?? {},
+      new Set(status?.mergedSystems ?? []),
+    )
+    // 公司/个人模式下隐藏当天没有对应事项的空卡片
+    const scoped = projectScope === 'all' ? views : views.filter((view) => view.totalItems > 0)
+    return selectedCalendarDate ? scoped.filter((view) => view.dailyReport.date === selectedCalendarDate) : scoped
+  }, [allReportRecords, selectedCalendarDate, projectScope, projectCategoryByName, status?.projectSystems, status?.mergedSystems])
   const monthSummary = useMemo(
     () => buildMonthSummary(allReportRecords, calendarYear, calendarMonth),
     [allReportRecords, calendarYear, calendarMonth],
   )
-  const activeProjects = useMemo(() => getActiveProjects(allReportRecords, status?.projects ?? []), [allReportRecords, status?.projects])
-  const visibleProjects = showAllProjects ? (status?.projects ?? []) : activeProjects.slice(0, 7)
+  const activeProjects = useMemo(() => getActiveProjects(allReportRecords, scopedProjects), [allReportRecords, scopedProjects])
+  const visibleProjects = showAllProjects ? scopedProjects : activeProjects.slice(0, 7)
   const discoveryItems = useMemo(() => discoveryDashboard?.items ?? [], [discoveryDashboard?.items])
   const filteredDiscoveries = useMemo(
     () =>
       discoveryItems.filter((item) => {
-        const statusMatched = discoveryStatusFilter === 'all' || item.status === discoveryStatusFilter
+        // 状态筛选只在「全部」视图下生效；机选/自选池本身已按状态划分
+        const statusMatched =
+          discoveryPool !== 'all' || discoveryStatusFilter === 'all' || item.status === discoveryStatusFilter
         const capabilityMatched = discoveryCapabilityFilter === 'all' || inferDiscoveryCapability(item) === discoveryCapabilityFilter
-        return statusMatched && capabilityMatched
+        return matchDiscoveryPool(item, discoveryPool) && statusMatched && capabilityMatched
       }),
-    [discoveryCapabilityFilter, discoveryItems, discoveryStatusFilter],
+    [discoveryCapabilityFilter, discoveryItems, discoveryPool, discoveryStatusFilter],
   )
   const priorityDiscoveries = useMemo(
     () =>
       discoveryItems
-        .filter((item) => item.validity === 'high' && ['portable', 'research'].includes(item.action))
+        .filter(
+          (item) =>
+            item.status === 'candidate' && !item.stale && item.validity === 'high' && ['portable', 'research'].includes(item.action),
+        )
+        .sort(
+          (left, right) =>
+            Number(isDiscoveredToday(right)) - Number(isDiscoveredToday(left)) || right.score - left.score,
+        )
         .slice(0, 4),
     [discoveryItems],
   )
+  const newTodayCount = useMemo(() => discoveryItems.filter(isDiscoveredToday).length, [discoveryItems])
+  const lastDiscoveryRefresh = discoveryDashboard?.refreshHistory?.length
+    ? discoveryDashboard.refreshHistory[discoveryDashboard.refreshHistory.length - 1]
+    : undefined
   const selectedDiscoveryView = useMemo(
     () => discoveryItems.find((item) => item.id === selectedDiscovery?.id) ?? selectedDiscovery,
     [discoveryItems, selectedDiscovery],
@@ -433,17 +499,6 @@ function App() {
     void sendChatMessage(question)
   }
 
-  function toggleReport(date: string) {
-    setExpandedReports((current) => {
-      const next = new Set(current)
-      if (next.has(date)) {
-        next.delete(date)
-      } else {
-        next.add(date)
-      }
-      return next
-    })
-  }
 
   function shiftCalendar(delta: number): void {
     setCalendarMonth((prev) => {
@@ -512,6 +567,19 @@ function App() {
       setBusy(null)
     }
   }
+
+  useEffect(() => {
+    if (!editing) {
+      return
+    }
+    function onKeyDown(event: KeyboardEvent) {
+      if (event.key === 'Escape') {
+        setEditing(null)
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [editing])
 
   useEffect(() => {
     let active = true
@@ -671,6 +739,7 @@ function App() {
                     title="询问项目"
                   >
                     <span>{project.name}</span>
+                    {project.category === 'personal' ? <i className="projectCategoryTag">个人</i> : null}
                   </button>
                   <button className="projectCopyButton" type="button" onClick={() => copyProjectPath(project)} title="复制路径">
                     <Link2 size={13} />
@@ -678,9 +747,9 @@ function App() {
                 </article>
               ))}
             </div>
-            {(status?.projects.length ?? 0) > activeProjects.slice(0, 7).length ? (
+            {scopedProjects.length > activeProjects.slice(0, 7).length ? (
               <button className="plainSideButton" type="button" onClick={() => setShowAllProjects((value) => !value)}>
-                {showAllProjects ? '收起项目' : `展开全部 ${status?.projects.length ?? 0} 个`}
+                {showAllProjects ? '收起项目' : `展开全部 ${scopedProjects.length} 个`}
               </button>
             ) : null}
           </div>
@@ -778,6 +847,19 @@ function App() {
           <section className="answerStrip panel" aria-label="日报问答结果">
             <strong>日报 Agent</strong>
             <p>卡片保持稳定展示；需要追问、查知识库或修改日报时，进入独立 Agent 页面处理。</p>
+            <div className="scopeSwitch" role="group" aria-label="日报展示范围">
+              {(['all', 'work', 'personal'] as const).map((scope) => (
+                <button
+                  key={scope}
+                  type="button"
+                  className={projectScope === scope ? 'active' : ''}
+                  aria-pressed={projectScope === scope}
+                  onClick={() => setProjectScope(scope)}
+                >
+                  {PROJECT_SCOPE_LABELS[scope]}
+                </button>
+              ))}
+            </div>
             <button type="button" onClick={() => setActiveTab('agent')}>
               <MessageSquareText size={14} />
               打开 Agent
@@ -788,21 +870,25 @@ function App() {
             className="masonry"
             columnClassName="masonryColumn"
           >
-            {reportCardViews.map(({ dailyReport, displayItems, totalItems }) => {
-              const isExpanded = expandedReports.has(dailyReport.date)
-              const visibleItems = isExpanded ? displayItems : displayItems.slice(0, CARD_PREVIEW_ITEM_LIMIT)
-              const hiddenCount = Math.max(displayItems.length - visibleItems.length, 0)
-
+            {reportCardViews.map(({ dailyReport, groups, totalItems }) => {
               return (
-                <article className="dayCard panel" data-report-date={dailyReport.date} key={dailyReport.date}>
+                <article
+                  className="dayCard panel"
+                  data-report-date={dailyReport.date}
+                  key={dailyReport.date}
+                  onClick={() => void openReportDetail(dailyReport)}
+                  aria-label={`查看 ${dailyReport.date} 日报详情`}
+                >
                   <header className="dayCardHeader">
-                    <div>
-                      <time>{dailyReport.date}</time>
-                      <span>
-                        {totalItems} 项
-                        {dailyReport.tokenUsage ? ` / ${formatDailyTokenCount(dailyReport.tokenUsage)}` : ''}
-                      </span>
-                    </div>
+                    <time>{dailyReport.date}</time>
+                    <span
+                      className="dayCardMeta"
+                      title={dailyReport.tokenUsage ? formatTokenUsageTitle(dailyReport.tokenUsage) : undefined}
+                      translate="no"
+                    >
+                      {totalItems} 项
+                      {dailyReport.tokenUsage ? ` / ${formatDailyTokenCount(dailyReport.tokenUsage)}` : ''}
+                    </span>
                   </header>
                   <div className="dayTags">
                     {dailyReport.reportTags.length ? (
@@ -816,51 +902,32 @@ function App() {
                     )}
                   </div>
                   <div className="reportItems">
-                    {visibleItems.map((item, index) => (
-                      <section className="reportItem" key={`${dailyReport.date}-${item.requirement}-${item.project ?? 'main'}-${index}`}>
-                        <h3 className="reportItemTitle">{item.requirement}</h3>
-                        <div className="reportItemMeta">
-                          {item.project ? <span>{item.project}</span> : null}
-                          {item.module && item.module !== '项目更新' ? <span>{item.module}</span> : null}
-                        </div>
-                        <ReactMarkdown>{`- ${item.text}`}</ReactMarkdown>
+                    {groups.map((group) => (
+                      <section className="reportProjectGroup" key={`${dailyReport.date}-${group.project}`}>
+                        <h3 className="reportProjectTitle">
+                          <span>{group.project}</span>
+                          {status?.projectSystems?.[group.project] ? (
+                            <i className="projectSystemTag">{status.projectSystems[group.project]}</i>
+                          ) : null}
+                          {group.category === 'personal' ? <i className="projectCategoryTag">个人</i> : null}
+                          <span className="reportProjectCount">{group.items.length} 项</span>
+                        </h3>
+                        <ul className="reportRequirementList">
+                          {group.items.map((item, index) => (
+                            <li key={`${dailyReport.date}-${group.project}-${item.requirement}-${index}`}>
+                              {stripImportanceMark(item.requirement)}
+                            </li>
+                          ))}
+                        </ul>
                       </section>
                     ))}
                   </div>
-                  {displayItems.length ? null : (
+                  {totalItems ? null : (
                     <div className="emptyReportCard">
                       <MessageSquareText size={14} />
                       <span>暂无匹配条目</span>
                     </div>
                   )}
-                  {displayItems.length > CARD_PREVIEW_ITEM_LIMIT ? (
-                    <button className="previewToggle" type="button" onClick={() => toggleReport(dailyReport.date)}>
-                      {isExpanded ? '收起' : `展开 ${hiddenCount} 项`}
-                    </button>
-                  ) : null}
-                  <footer className="dayFooter">
-                    <div className="dayFooterMeta">
-                      {dailyReport.tokenUsage ? (
-                        <span
-                          className="tokenBadge"
-                          title={formatTokenUsageTitle(dailyReport.tokenUsage)}
-                          aria-label={`token 数：${formatDailyTokenCount(dailyReport.tokenUsage)}`}
-                          translate="no"
-                        >
-                          {formatDailyTokenCount(dailyReport.tokenUsage)}
-                        </span>
-                      ) : null}
-                    </div>
-                    <button
-                      className="editButton"
-                      type="button"
-                      onClick={() => void openReportDetail(dailyReport)}
-                      aria-label={`查看 ${dailyReport.date} 日报详情`}
-                    >
-                      <Eye size={14} />
-                      详情
-                    </button>
-                  </footer>
                 </article>
               )
             })}
@@ -939,16 +1006,23 @@ function App() {
               <h2>Agent 发现</h2>
             </div>
             <p>每天挖掘 GitHub 上值得长期跟进的 agent、skill、workflow 和 tool-use 项目，优先保留能迁移到本地研发工作流的内容。</p>
-            <button type="button" onClick={refreshDiscoveries} disabled={busy === 'discoveries'}>
-              <RefreshCw size={15} />
-              {busy === 'discoveries' ? '正在发现' : '发现今日项目'}
-            </button>
+            <div className="discoveryHeroSide">
+              <button type="button" onClick={refreshDiscoveries} disabled={busy === 'discoveries'}>
+                <RefreshCw size={15} />
+                {busy === 'discoveries' ? '正在发现' : '发现今日项目'}
+              </button>
+              <span className="discoveryRefreshInfo">
+                {lastDiscoveryRefresh
+                  ? `上次刷新 ${formatDateTime(lastDiscoveryRefresh.at)} · 今日新增 ${newTodayCount} 个`
+                  : '尚未记录自动刷新'}
+              </span>
+            </div>
           </section>
 
           <section className="discoveryToolbar panel">
             <div className="discoveryStats">
               <div>
-                <strong>{discoveryDashboard?.stats.total ?? 0}</strong>
+                <strong>{discoveryDashboard?.stats.candidate ?? 0}</strong>
                 <span>候选</span>
               </div>
               <div>
@@ -968,6 +1042,11 @@ function App() {
               <input
                 value={discoveryUrl}
                 onChange={(event) => setDiscoveryUrl(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter' && busy !== 'discovery-manual') {
+                    void addDiscoveryUrl()
+                  }
+                }}
                 placeholder="手动添加 GitHub URL"
                 aria-label="手动添加 GitHub URL"
               />
@@ -985,35 +1064,51 @@ function App() {
             </section>
           ) : null}
 
-          <section className="discoveryQueue panel" aria-label="优先研究队列">
+          <section className="discoveryQueue panel" aria-label="今日机选推荐">
             <div className="discoveryQueueTitle">
               <div>
-                <p className="eyebrow">Research Queue</p>
-                <h2>优先研究队列</h2>
+                <p className="eyebrow">Daily Picks</p>
+                <h2>今日机选推荐</h2>
               </div>
-              <span>{priorityDiscoveries.length || 0} 个高有效候选</span>
+              <span>{priorityDiscoveries.length || 0} 个高有效机选候选</span>
             </div>
             <div className="discoveryQueueList">
               {priorityDiscoveries.length ? (
                 priorityDiscoveries.map((item) => (
                   <article key={item.id}>
                     <div>
-                      <strong>{item.fullName}</strong>
+                      <strong>
+                        {item.fullName}
+                        {isDiscoveredToday(item) ? <em className="newBadge">NEW</em> : null}
+                      </strong>
                       <span>{formatDiscoveryAction(item.action)} / {formatDiscoveryCapability(inferDiscoveryCapability(item))}</span>
                     </div>
-                    <p>{item.usefulness}</p>
+                    <p>{item.summary}</p>
                     <button type="button" onClick={() => openDiscoveryDetail(item)}>
                       详情
                     </button>
                   </article>
                 ))
               ) : (
-                <div className="discoveryQueueEmpty">暂无高有效候选，先刷新或手动添加 GitHub URL。</div>
+                <div className="discoveryQueueEmpty">暂无高有效机选候选，先刷新或手动添加 GitHub URL。</div>
               )}
             </div>
           </section>
 
           <section className="discoveryFilters" aria-label="发现筛选">
+            <div className="discoveryFilterGroup">
+              <span>视图</span>
+              {(['auto', 'curated', 'all'] as DiscoveryPool[]).map((pool) => (
+                <button
+                  className={discoveryPool === pool ? 'active' : ''}
+                  type="button"
+                  key={pool}
+                  onClick={() => setDiscoveryPool(pool)}
+                >
+                  {formatDiscoveryPool(pool)}
+                </button>
+              ))}
+            </div>
             <div className="discoveryFilterGroup">
               <span>能力方向</span>
               {(['all', 'tools', 'workflow', 'memory', 'evals', 'guardrails', 'coding', 'product'] as DiscoveryCapability[]).map((capability) => (
@@ -1027,19 +1122,21 @@ function App() {
                 </button>
               ))}
             </div>
-            <div className="discoveryFilterGroup">
-              <span>状态</span>
-            {(['all', 'candidate', 'saved', 'researching', 'portable', 'absorbed', 'ignored'] as Array<DiscoveryStatus | 'all'>).map((statusValue) => (
-              <button
-                className={discoveryStatusFilter === statusValue ? 'active' : ''}
-                type="button"
-                key={statusValue}
-                onClick={() => setDiscoveryStatusFilter(statusValue)}
-              >
-                {formatDiscoveryStatus(statusValue)}
-              </button>
-            ))}
-            </div>
+            {discoveryPool === 'all' ? (
+              <div className="discoveryFilterGroup">
+                <span>状态</span>
+                {(['all', 'candidate', 'saved', 'researching', 'portable', 'absorbed', 'ignored'] as Array<DiscoveryStatus | 'all'>).map((statusValue) => (
+                  <button
+                    className={discoveryStatusFilter === statusValue ? 'active' : ''}
+                    type="button"
+                    key={statusValue}
+                    onClick={() => setDiscoveryStatusFilter(statusValue)}
+                  >
+                    {formatDiscoveryStatus(statusValue)}
+                  </button>
+                ))}
+              </div>
+            ) : null}
           </section>
 
           <section className="discoveryGrid">
@@ -1047,7 +1144,11 @@ function App() {
                 <article className="discoveryCard panel" key={item.id}>
                   <header>
                     <div>
-                      <span>{formatDiscoveryKind(item.kind)}</span>
+                      <span>
+                        {formatDiscoveryKind(item.kind)}
+                        {isDiscoveredToday(item) ? <em className="newBadge">NEW</em> : null}
+                        {item.stale ? <em className="staleBadge">沉底</em> : null}
+                      </span>
                       <h3>{item.fullName}</h3>
                     </div>
                     <strong className={`validityBadge ${item.validity ?? 'medium'}`}>{formatDiscoveryValidity(item.validity ?? 'medium')}</strong>
@@ -1233,7 +1334,7 @@ function App() {
               <div className="settingsList">
                 <div>
                   <span>扫描目录</span>
-                  <code>{status?.config.scanRoot ?? '/Users/litianyu/code'}</code>
+                  <code>{status?.config.scanRoot ?? '/Users/litianyu/code,/Users/litianyu/personal'}</code>
                 </div>
                 <div>
                   <span>日报目录</span>
@@ -2817,16 +2918,50 @@ function formatKbDirectoryKind(kind: KbDirectoryKind): string {
   return '总览'
 }
 
-function buildReportCardViews(reports: DailyReportRecord[]): ReportCardView[] {
+function buildReportCardViews(
+  reports: DailyReportRecord[],
+  scope: ProjectScope,
+  categoryByName: Map<string, ProjectCategory>,
+  systemsByProject: Record<string, string>,
+  mergedSystems: Set<string>,
+): ReportCardView[] {
   return reports.map((dailyReport) => {
-    const displayItems = flattenReportSections(parseDailyReport(dailyReport.markdown)).map(toPanelDisplayItem).filter(isReportDisplayItem)
+    // 新日报的分类来自「（个人）」标题后缀；老日报无标记，用项目列表的分类兜底，未知项目按公司处理。
+    const sections = parseDailyReport(dailyReport.markdown).filter(
+      (section) => scope === 'all' || (section.category ?? categoryByName.get(section.project) ?? 'work') === scope,
+    )
+    const displayItems = flattenReportSections(sections)
+      // 工具名兜底组与文件名伪项目组不上卡片，详情弹窗仍可看到完整 markdown
+      .filter((item) => !item.project || !isHiddenCardProject(item.project))
+      .map(toPanelDisplayItem)
+      .filter(isReportDisplayItem)
+    const categoryBySection = new Map(sections.map((section) => [section.project, section.category]))
+    const groups: ReportProjectGroup[] = []
+    for (const item of displayItems) {
+      // 旧格式日报的条目可能没有 project（来源行缺项目名），归到「未标注项目」组兜底。
+      const project = item.project ?? '未标注项目'
+      const system = systemsByProject[project]
+      // 标记合并的体系（如 Colorbox 的多个仓库）在卡片上归成一个体系组
+      const groupKey = system && mergedSystems.has(system) ? system : project
+      const category = categoryBySection.get(project) ?? categoryByName.get(project) ?? 'work'
+      let group = groups.find((candidate) => candidate.project === groupKey)
+      if (!group) {
+        group = { project: groupKey, category, items: [] }
+        groups.push(group)
+      } else if (category === 'work' && group.category === 'personal') {
+        // 合并组只要有公司项目成员就按公司展示
+        group.category = 'work'
+      }
+      group.items.push(item)
+    }
     return {
       dailyReport,
-      displayItems,
+      groups,
       totalItems: displayItems.length,
     }
   })
 }
+
 
 function readStoredReportStatuses(): Record<string, ReportStatus> {
   try {
@@ -2845,6 +2980,32 @@ function formatReportStatus(status: ReportStatus): string {
     return '需重写'
   }
   return '待确认'
+}
+
+/** 与后端 CURATED_STATUSES 对齐：这些状态属于人工沉淀的自选库。 */
+const CURATED_DISCOVERY_STATUSES: DiscoveryStatus[] = ['saved', 'portable', 'absorbed']
+
+function matchDiscoveryPool(item: AgentDiscoveryItem, pool: DiscoveryPool): boolean {
+  if (pool === 'auto') {
+    return item.status === 'candidate' && !item.stale
+  }
+  if (pool === 'curated') {
+    return CURATED_DISCOVERY_STATUSES.includes(item.status)
+  }
+  return true
+}
+
+function isDiscoveredToday(item: AgentDiscoveryItem): boolean {
+  return new Date(item.discoveredAt).toDateString() === new Date().toDateString()
+}
+
+function formatDiscoveryPool(pool: DiscoveryPool): string {
+  const labels: Record<DiscoveryPool, string> = {
+    auto: '今日机选',
+    curated: '自选库',
+    all: '全部',
+  }
+  return labels[pool]
 }
 
 function formatDiscoveryStatus(status: DiscoveryStatus | 'all'): string {
@@ -3012,13 +3173,21 @@ function parseDailyReport(markdown: string): ReportProjectSection[] {
 
   return sections.map((section) => {
     const lines = section.split('\n')
-    const project = lines[0]?.replace(/^##\s+/, '').trim() || '项目'
+    const rawProject = lines[0]?.replace(/^##\s+/, '').trim() || '项目'
+    const isPersonal = /（个人）$/.test(rawProject)
+    const project = rawProject.replace(/（个人）$/, '').trim() || '项目'
     const body = lines.slice(1).join('\n').trim()
     return {
       project,
+      category: isPersonal ? ('personal' as const) : undefined,
       modules: parseModules(body),
     }
   })
+}
+
+/** 卡片列表只显示干净标题；重点标记 🔴 保留在 markdown 与详情弹窗中。 */
+function stripImportanceMark(requirement: string): string {
+  return requirement.replace(/^🔴\s*/, '').trim()
 }
 
 function displayTagLabel(label: string): string {

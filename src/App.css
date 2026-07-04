@@ -537,6 +537,18 @@ button:hover {
   color: #6a7b72;
 }
 
+.projectCategoryTag {
+  flex: 0 0 auto;
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: #eef3ee;
+  color: #6a7b72;
+  font-size: 10px;
+  font-style: normal;
+  font-weight: 800;
+  line-height: 1.4;
+}
+
 .tag {
   display: inline-flex;
   align-items: center;
@@ -743,6 +755,41 @@ button:hover {
   font-size: 12px;
   font-weight: 850;
   white-space: nowrap;
+}
+
+.discoveryHeroSide {
+  display: grid;
+  gap: 6px;
+  justify-items: end;
+}
+
+.discoveryRefreshInfo {
+  color: #6b786f;
+  font-size: 11px;
+  font-weight: 800;
+  white-space: nowrap;
+}
+
+.newBadge,
+.staleBadge {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 9px;
+  font-style: normal;
+  font-weight: 900;
+  vertical-align: middle;
+}
+
+.newBadge {
+  background: #2d6a4b;
+  color: #ffffff;
+}
+
+.staleBadge {
+  background: #eceeec;
+  color: #6b786f;
 }
 
 .discoveryStats {
@@ -2578,11 +2625,37 @@ button:hover {
 
 .answerStrip {
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto;
+  grid-template-columns: auto minmax(0, 1fr) auto auto;
   align-items: center;
   gap: 12px;
   margin-bottom: 16px;
   padding: 10px 12px;
+}
+
+.scopeSwitch {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  gap: 2px;
+  border-radius: 9px;
+  background: #e7efe9;
+}
+
+.answerStrip .scopeSwitch button {
+  min-height: 26px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: #5d6c63;
+  font-size: 12px;
+  font-weight: 800;
+}
+
+.answerStrip .scopeSwitch button.active {
+  background: #ffffff;
+  color: #20352a;
+  box-shadow: 0 1px 2px rgba(32, 53, 42, 0.12);
 }
 
 .answerStrip strong {
@@ -2633,20 +2706,21 @@ button:hover {
   min-height: 0;
   margin-bottom: 18px;
   padding: 12px;
+  transition: box-shadow 0.18s ease, transform 0.18s ease;
+  cursor: pointer;
+}
+
+.dayCard:hover {
+  box-shadow: 0 10px 28px rgba(23, 32, 27, 0.14);
+  transform: translateY(-2px);
 }
 
 .dayCardHeader {
   display: flex;
-  align-items: flex-start;
+  align-items: baseline;
   justify-content: space-between;
   gap: 12px;
   margin-bottom: 8px;
-}
-
-.dayCardHeader div {
-  display: grid;
-  gap: 3px;
-  min-width: 0;
 }
 
 .dayCardHeader time {
@@ -2656,10 +2730,12 @@ button:hover {
   line-height: 1.1;
 }
 
-.dayCardHeader div > span {
+.dayCardMeta {
+  flex: 0 0 auto;
   color: #748078;
   font-size: 10px;
   font-weight: 850;
+  white-space: nowrap;
 }
 
 .matchReason {
@@ -2671,10 +2747,24 @@ button:hover {
 
 .dayTags {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   gap: 5px;
   min-height: 20px;
   margin-bottom: 8px;
+  overflow-x: auto;
+  /* 单行向右滑动展示，隐藏滚动条 */
+  scrollbar-width: none;
+}
+
+.dayTags::-webkit-scrollbar {
+  display: none;
+}
+
+.dayTags .tag {
+  flex: 0 0 auto;
+  flex-wrap: nowrap;
+  margin-bottom: 0;
+  white-space: nowrap;
 }
 
 .reportItems {
@@ -2691,6 +2781,74 @@ button:hover {
   color: #748078;
   font-size: 12px;
   font-weight: 800;
+}
+
+.reportProjectGroup {
+  display: grid;
+  gap: 7px;
+  padding: 8px 9px;
+  border: 1px solid rgba(23, 32, 27, 0.07);
+  border-radius: 7px;
+  background: #fbfdfb;
+}
+
+.reportRequirementList {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.reportRequirementList li {
+  position: relative;
+  padding-left: 15px;
+  color: #19291f;
+  font-size: 12px;
+  font-weight: 750;
+  line-height: 1.35;
+}
+
+.reportRequirementList li::before {
+  position: absolute;
+  top: 0.42em;
+  left: 2px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #10b981;
+  content: "";
+}
+
+.reportProjectTitle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  color: #2c5a44;
+  font-size: 12.5px;
+  font-weight: 900;
+  line-height: 1.3;
+}
+
+.reportProjectCount {
+  margin-left: auto;
+  color: #90a097;
+  font-size: 10px;
+  font-weight: 800;
+}
+
+.projectSystemTag {
+  flex: 0 0 auto;
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: #e8f0f8;
+  color: #4a6b8a;
+  font-size: 10px;
+  font-style: normal;
+  font-weight: 800;
+  line-height: 1.4;
+  white-space: nowrap;
 }
 
 .reportItem {
@@ -2798,78 +2956,6 @@ button:hover {
   color: #4b5a51;
   font-size: 11px;
   line-height: 1.34;
-}
-
-.previewToggle {
-  justify-self: start;
-  min-height: 24px;
-  margin: -2px 0 8px;
-  padding: 0 8px;
-  border: 0;
-  background: transparent;
-  color: #3f6f55;
-  font-size: 11px;
-  font-weight: 800;
-}
-
-.previewToggle:hover {
-  background: #edf7f1;
-}
-
-.dayFooter {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 12px;
-  margin-top: auto;
-  padding-top: 8px;
-  border-top: 1px solid rgba(23, 32, 27, 0.08);
-}
-
-.dayFooter time {
-  color: #748078;
-  font-size: 11px;
-  font-weight: 800;
-}
-
-.dayFooterMeta {
-  display: inline-flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-}
-
-.tokenBadge,
-.itemCountBadge {
-  display: inline-flex;
-  align-items: center;
-  min-height: 20px;
-  padding: 0 7px;
-  border-radius: 999px;
-  background: rgba(39, 101, 72, 0.08);
-  color: #3f6f55;
-  font-size: 10px;
-  font-weight: 800;
-  line-height: 1;
-  white-space: nowrap;
-}
-
-.itemCountBadge {
-  background: rgba(79, 97, 86, 0.08);
-  color: #69776f;
-}
-
-.editButton {
-  display: inline-flex;
-  align-items: center;
-  min-height: 26px;
-  padding: 0 8px;
-  gap: 6px;
-  border-radius: 8px;
-  color: #284c3b;
-  font-size: 11px;
-  font-weight: 800;
 }
 
 .modalBackdrop {
