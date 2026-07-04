@@ -1,6 +1,7 @@
 import express from 'express'
 import { getConfig } from '../core/config'
 import { discoverProjects } from '../core/discoverProjects'
+import { loadMergedSystems, loadProjectSystems } from '../core/projectSystems'
 import { createProjectProfiles } from '../core/profiles'
 import { getTodayInTimezone } from '../core/codingTokenUsage'
 import {
@@ -31,13 +32,15 @@ app.use(express.json())
 app.get('/api/status', async (_request, response) => {
   const config = getConfig()
   const today = getTodayInTimezone(config.timezone)
-  const [projects, tags, latestReport, reportTags, reports, qaRecords] = await Promise.all([
+  const [projects, tags, latestReport, reportTags, reports, qaRecords, projectSystems, mergedSystems] = await Promise.all([
     discoverProjects(config.scanRoot),
     loadOrExtractTags(config),
     readLatestReport(config),
     readLatestReportTags(config),
     listDailyReports(config),
     getQaRecords(config, today),
+    loadProjectSystems(config.aliasesPath),
+    loadMergedSystems(config.aliasesPath),
   ])
 
   const payload: StatusResponse = {
@@ -48,6 +51,8 @@ app.get('/api/status', async (_request, response) => {
       llmEnabled: Boolean(config.llmApiKey),
     },
     projects,
+    projectSystems,
+    mergedSystems,
     tags,
     reportTags,
     latestReport,

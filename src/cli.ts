@@ -2,10 +2,12 @@ import { Command } from 'commander'
 import { mkdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { homedir } from 'node:os'
+import { refreshAgentDiscoveries } from './core/agentDiscovery'
 import { createKbAuditReport, renderKbAuditMarkdown } from './core/kbAudit'
 import { readChromaRecords } from './core/chromaSqlite'
 import { getConfig } from './core/config'
 import { discoverProjects } from './core/discoverProjects'
+import { monthRange, writeProjectStats } from './core/projectStats'
 import { extractAndSaveTags } from './core/report'
 import { runDailyReport } from './core/report'
 import { writeLaunchdPlist } from './core/schedule'
@@ -45,6 +47,34 @@ program
     console.log(result.markdown)
     console.log(`Token usage: ${describeTokenUsage(result.tokenUsage)}`)
     console.log(`Report written to ${result.reportPath}`)
+  })
+
+program
+  .command('discover')
+  .description('Refresh GitHub agent discoveries')
+  .action(async () => {
+    const dashboard = await refreshAgentDiscoveries(getConfig())
+    const lastRefresh = dashboard.refreshHistory[dashboard.refreshHistory.length - 1]
+    console.log(
+      `Discoveries refreshed: +${lastRefresh?.added ?? 0} new, ${lastRefresh?.updated ?? 0} updated, ${dashboard.stats.total} total`,
+    )
+  })
+
+program
+  .command('stats')
+  .description('Aggregate project effort days from daily run data')
+  .option('--month <yyyy-MM>', 'Aggregate a calendar month (default: current month)')
+  .option('--from <yyyy-MM-dd>', 'Range start (overrides --month, requires --to)')
+  .option('--to <yyyy-MM-dd>', 'Range end')
+  .action(async (options: { month?: string; from?: string; to?: string }) => {
+    const config = getConfig()
+    const useCustomRange = Boolean(options.from && options.to)
+    const month = options.month ?? new Date().toISOString().slice(0, 7)
+    const range = useCustomRange ? { from: options.from!, to: options.to! } : monthRange(month)
+    const label = useCustomRange ? undefined : month
+    const { path, markdown } = await writeProjectStats(config, range, label)
+    console.log(markdown)
+    console.log(`Stats written to ${path}`)
   })
 
 program
