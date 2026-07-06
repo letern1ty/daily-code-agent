@@ -75,6 +75,21 @@ const TOOL_FALLBACK_PROJECTS = new Set(['claude-code', 'codex', 'opencode'])
 /** 周报确认弹窗「稍后再说」的记忆键；自动弹出、Esc、手动打开三处必须共用同一格式。 */
 const weeklyDismissKey = (from: string) => `daily-code-agent.weekly-confirm-dismissed.${from}`
 
+/** busy 动作运行时展示的过程说明，管理长任务预期（生成日报要跑全量采集 + 两次模型调用）。 */
+const ACTION_RUNNING_HINTS: Record<string, string> = {
+  report: '正在采集全量代码改动与问答记录，并调用模型汇总——全天数据通常需要 2~5 分钟，请勿重复点击',
+  current: '正在重新采集今日改动快照并刷新当前任务',
+  tokens: '正在统计各 coding 工具今日的 token 消耗',
+}
+
+function formatElapsed(ms: number): string {
+  const seconds = Math.max(0, Math.floor(ms / 1000))
+  if (seconds < 60) {
+    return `${seconds}s`
+  }
+  return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`
+}
+
 /** 老日报存在「codex、claude-code」这种合并组，各段全是工具名时同样视为工具桶。 */
 function isToolFallbackProject(project: string): boolean {
   const parts = project
@@ -142,6 +157,10 @@ function App() {
   const [selectedDiscovery, setSelectedDiscovery] = useState<AgentDiscoveryItem | null>(null)
   const [discoveryDraft, setDiscoveryDraft] = useState<DiscoverySkillDraft | null>(null)
   const [busy, setBusy] = useState<string | null>(null)
+  /** busy 动作的起始时间戳，驱动按钮上的实时耗时显示。 */
+  const [busyStartedAt, setBusyStartedAt] = useState<number | null>(null)
+  const [busyElapsed, setBusyElapsed] = useState(0)
+  const [toast, setToast] = useState<{ kind: 'success' | 'error'; text: string } | null>(null)
   const [message, setMessage] = useState('准备就绪')
   const [editing, setEditing] = useState<DailyReportRecord | null>(null)
   const [actionResult, setActionResult] = useState<ActionResultView | null>(null)
@@ -549,8 +568,11 @@ function App() {
   }
 
   async function runAction(action: ActionKey, url: string, body?: Record<string, unknown>) {
+    const startedAt = Date.now()
     try {
       setBusy(action)
+      setBusyStartedAt(startedAt)
+      setBusyElapsed(0)
       setActionError(null)
       setActionResult(null)
       const response = await fetch(url, {
@@ -569,13 +591,16 @@ function App() {
       }
       setActionResult(describeActionResult(action, data))
       setMessage(actionText[action] ?? '操作完成')
+      setToast({ kind: 'success', text: `${actionText[action] ?? '操作完成'} · 耗时 ${formatElapsed(Date.now() - startedAt)}` })
       await loadStatus()
     } catch (error) {
       const detail = error instanceof Error ? error.message : '操作失败'
       setActionError(detail)
       setMessage('操作失败')
+      setToast({ kind: 'error', text: `操作失败：${detail}` })
     } finally {
       setBusy(null)
+      setBusyStartedAt(null)
     }
   }
 
@@ -647,6 +672,25 @@ function App() {
       active = false
     }
   }, [isWeeklyTab])
+
+  // busy 期间每秒刷新耗时显示；toast 展示后自动消失（失败多留一会）
+  useEffect(() => {
+    if (!busyStartedAt) {
+      return
+    }
+    const timer = setInterval(() => {
+      setBusyElapsed(Math.floor((Date.now() - busyStartedAt) / 1000))
+    }, 1000)
+    return () => clearInterval(timer)
+  }, [busyStartedAt])
+
+  useEffect(() => {
+    if (!toast) {
+      return
+    }
+    const timer = setTimeout(() => setToast(null), toast.kind === 'error' ? 6000 : 4000)
+    return () => clearTimeout(timer)
+  }, [toast])
 
   useEffect(() => {
     if (!editing) {
@@ -907,17 +951,23 @@ function App() {
             </div>
           </section>
           <button type="button" onClick={() => runAction('report', '/api/report/generate')} disabled={Boolean(busy)}>
-            <Play size={17} />
-            {busy === 'report' ? '正在生成日报' : '生成今日日报'}
+            <Play size={17} className={busy === 'report' ? 'spinIcon' : ''} />
+            {busy === 'report' ? `正在生成日报 · ${formatElapsed(busyElapsed * 1000)}` : '生成今日日报'}
           </button>
           <button type="button" onClick={() => runAction('current', '/api/current/update')} disabled={Boolean(busy)}>
-            <ScanLine size={17} />
-            {busy === 'current' ? '正在更新当前任务' : '更新当前任务'}
+            <ScanLine size={17} className={busy === 'current' ? 'spinIcon' : ''} />
+            {busy === 'current' ? `正在更新当前任务 · ${formatElapsed(busyElapsed * 1000)}` : '更新当前任务'}
           </button>
           <button type="button" onClick={() => runAction('tokens', '/api/tokens/update')} disabled={Boolean(busy)}>
-            <RefreshCw size={17} />
-            {busy === 'tokens' ? '正在更新 token' : '更新 token'}
+            <RefreshCw size={17} className={busy === 'tokens' ? 'spinIcon' : ''} />
+            {busy === 'tokens' ? `正在更新 token · ${formatElapsed(busyElapsed * 1000)}` : '更新 token'}
           </button>
+          {busy && ACTION_RUNNING_HINTS[busy] ? (
+            <p className="runningHint" aria-live="polite">
+              <RefreshCw size={13} className="spinIcon" />
+              {ACTION_RUNNING_HINTS[busy]}
+            </p>
+          ) : null}
 
           {actionResult ? (
             <section className="actionResult" aria-live="polite">
@@ -1697,6 +1747,13 @@ function App() {
             </section>
           </div>
         </section>
+      ) : null}
+
+      {toast ? (
+        <div className={`actionToast ${toast.kind}`} role="status" aria-live="polite">
+          {toast.kind === 'success' ? <CheckCircle2 size={15} /> : <AlertCircle size={15} />}
+          <span>{toast.text}</span>
+        </div>
       ) : null}
 
       {weeklyConfirmFrom ? (() => {

@@ -3239,6 +3239,79 @@ button:hover {
   color: #ffffff;
 }
 
+@keyframes actionSpin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.spinIcon {
+  animation: actionSpin 1s linear infinite;
+}
+
+.runningHint {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin: -2px 0 0;
+  padding: 8px 10px;
+  border: 1px dashed rgba(39, 101, 72, 0.25);
+  border-radius: 8px;
+  background: #f1f8f4;
+  color: #3f6f55;
+  font-size: 11px;
+  font-weight: 750;
+  line-height: 1.5;
+}
+
+.runningHint svg {
+  flex: 0 0 auto;
+  margin-top: 2px;
+}
+
+@keyframes toastIn {
+  from {
+    transform: translateY(-8px);
+    opacity: 0;
+  }
+  to {
+    transform: translateY(0);
+    opacity: 1;
+  }
+}
+
+.actionToast {
+  position: fixed;
+  top: 18px;
+  right: 18px;
+  z-index: 40;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  max-width: 380px;
+  padding: 10px 14px;
+  border-radius: 10px;
+  box-shadow: 0 10px 28px rgba(23, 32, 27, 0.18);
+  font-size: 12px;
+  font-weight: 800;
+  animation: toastIn 0.2s ease;
+}
+
+.actionToast.success {
+  border: 1px solid rgba(16, 185, 129, 0.4);
+  background: #eafaf3;
+  color: #0e6f4f;
+}
+
+.actionToast.error {
+  border: 1px solid rgba(220, 107, 90, 0.4);
+  background: #fdf0ee;
+  color: #a8483a;
+}
+
 .confirmOpenBtn {
   min-height: 22px;
   padding: 0 8px;
