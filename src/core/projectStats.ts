@@ -29,6 +29,8 @@ export interface SystemStat {
   /** 体系内成员项目当月的活跃日期并集大小。 */
   days: number
   projects: string[]
+  /** 成员项目全部为个人项目时为 personal，否则 work。 */
+  category: ProjectCategory
 }
 
 export interface ProjectStatsResult {
@@ -39,9 +41,14 @@ export interface ProjectStatsResult {
   stats: ProjectStat[]
   /** 按体系聚合的投入（按天数降序），未配置体系的项目归入「未分组」。 */
   systemStats: SystemStat[]
+  /** 公司/个人投入天数（各自成员项目活跃日期的并集）。 */
+  categoryDays: Record<ProjectCategory, number>
 }
 
 const RUN_FILE_PATTERN = /^(\d{4}-\d{2}-\d{2})\.json$/
+
+/** QA 归属兜不到真实项目时的工具名桶；不是项目，不参与投入统计（老运行数据中残留较多）。 */
+const TOOL_FALLBACK_PROJECTS = new Set(['claude-code', 'codex', 'opencode'])
 
 /** 从 .data/runs/<date>.json 聚合日期范围内每个项目的投入天数与需求，天数=项目出现在当天日报 items 中即计 1 天。 */
 export async function collectProjectStats(config: AgentConfig, range: ProjectStatsRange): Promise<ProjectStatsResult> {
@@ -51,7 +58,7 @@ export async function collectProjectStats(config: AgentConfig, range: ProjectSta
   try {
     files = await readdir(runDir)
   } catch {
-    return { ...range, reportDays: 0, stats: [], systemStats: [] }
+    return { ...range, reportDays: 0, stats: [], systemStats: [], categoryDays: { work: 0, personal: 0 } }
   }
 
   const dates = files
@@ -79,6 +86,9 @@ export async function collectProjectStats(config: AgentConfig, range: ProjectSta
     ])
     for (const item of items) {
       for (const project of splitProjects(item.project)) {
+        if (TOOL_FALLBACK_PROJECTS.has(project)) {
+          continue
+        }
         const stat = statsByProject.get(project) ?? {
           project,
           category: categoryByName.get(project) ?? 'work',
@@ -105,23 +115,39 @@ export async function collectProjectStats(config: AgentConfig, range: ProjectSta
   const stats = Array.from(statsByProject.values()).sort(
     (a, b) => b.days.length - a.days.length || a.project.localeCompare(b.project),
   )
-  return { ...range, reportDays, stats, systemStats: buildSystemStats(stats) }
+  return { ...range, reportDays, stats, systemStats: buildSystemStats(stats), categoryDays: buildCategoryDays(stats) }
 }
 
 function buildSystemStats(stats: ProjectStat[]): SystemStat[] {
-  const groups = new Map<string, { days: Set<string>; projects: string[] }>()
+  const groups = new Map<string, { days: Set<string>; projects: string[]; allPersonal: boolean }>()
   for (const stat of stats) {
     const system = stat.system ?? '未分组'
-    const group = groups.get(system) ?? { days: new Set<string>(), projects: [] }
+    const group = groups.get(system) ?? { days: new Set<string>(), projects: [], allPersonal: true }
     for (const day of stat.days) {
       group.days.add(day)
     }
     group.projects.push(stat.project)
+    group.allPersonal &&= stat.category === 'personal'
     groups.set(system, group)
   }
   return Array.from(groups.entries())
-    .map(([system, group]) => ({ system, days: group.days.size, projects: group.projects }))
+    .map(([system, group]) => ({
+      system,
+      days: group.days.size,
+      projects: group.projects,
+      category: (group.allPersonal ? 'personal' : 'work') as ProjectCategory,
+    }))
     .sort((a, b) => b.days - a.days || a.system.localeCompare(b.system))
+}
+
+function buildCategoryDays(stats: ProjectStat[]): Record<ProjectCategory, number> {
+  const days: Record<ProjectCategory, Set<string>> = { work: new Set(), personal: new Set() }
+  for (const stat of stats) {
+    for (const day of stat.days) {
+      days[stat.category].add(day)
+    }
+  }
+  return { work: days.work.size, personal: days.personal.size }
 }
 
 export function renderProjectStatsMarkdown(result: ProjectStatsResult): string {
@@ -129,7 +155,7 @@ export function renderProjectStatsMarkdown(result: ProjectStatsResult): string {
   if (!result.stats.length) {
     return `${heading}\n\n> 该时间段内没有日报运行数据。\n`
   }
-  const overview = `> 共 ${result.reportDays} 个工作日有日报，覆盖 ${result.stats.length} 个项目。天数按「项目当天出现在日报中」计，同一天做多个项目会分别计入。`
+  const overview = `> 共 ${result.reportDays} 个工作日有日报，覆盖 ${result.stats.length} 个项目；公司项目投入 ${result.categoryDays.work} 天、个人项目投入 ${result.categoryDays.personal} 天（各取活跃日期并集）。天数按「项目当天出现在日报中」计，同一天做多个项目会分别计入。`
   const rows = result.stats.map((stat) => {
     const name = stat.category === 'personal' ? `${stat.project}${PERSONAL_HEADING_SUFFIX}` : stat.project
     const days = stat.days.map((day) => day.slice(5)).join('、')
@@ -137,7 +163,8 @@ export function renderProjectStatsMarkdown(result: ProjectStatsResult): string {
     return `| ${name} | ${stat.system ?? '-'} | ${stat.days.length} | ${stat.requirements.length} | ${highlight} | ${days} |`
   })
   const systemRows = result.systemStats.map(
-    (stat) => `| ${stat.system} | ${stat.days} | ${stat.projects.join('、')} |`,
+    (stat) =>
+      `| ${stat.category === 'personal' ? `${stat.system}${PERSONAL_HEADING_SUFFIX}` : stat.system} | ${stat.days} | ${stat.projects.join('、')} |`,
   )
   return [
     heading,
@@ -149,6 +176,8 @@ export function renderProjectStatsMarkdown(result: ProjectStatsResult): string {
     ...rows,
     '',
     '## 按体系',
+    '',
+    `> 公司 ${result.categoryDays.work} 天 ｜ 个人 ${result.categoryDays.personal} 天`,
     '',
     '| 体系 | 投入天数 | 项目 |',
     '| --- | --- | --- |',

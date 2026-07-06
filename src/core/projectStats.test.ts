@@ -28,6 +28,11 @@ describe('projectStats', () => {
     expect(kb?.category).toBe('personal')
     // 投入天数降序
     expect(result.stats[0].project).toBe('va-lottery-fed')
+    // 公司/个人各取活跃日期并集
+    expect(result.categoryDays).toEqual({ work: 2, personal: 2 })
+    // 工具桶伪项目（claude-code/codex/opencode）被排除，不产生「未分组」
+    expect(result.stats.find((stat) => stat.project === 'claude-code')).toBeUndefined()
+    expect(result.systemStats.find((stat) => stat.system === '未分组')).toBeUndefined()
   })
 
   test('range filtering excludes runs outside the window', async () => {
@@ -46,10 +51,12 @@ describe('projectStats', () => {
     expect(markdown).toContain('| 项目 | 体系 | 投入天数 | 需求数 | 重点需求 | 活跃日期 |')
     expect(markdown).toContain('| va-lottery-fed | 游戏与竞彩 | 2 | 2 | 足球前瞻页面优化 | 07-01、07-02 |')
     expect(markdown).toContain('| daily-code-agent（个人） | AI工程 | 1 |')
-    // 体系小计：天数为成员项目活跃日期并集
+    // 体系小计：天数为成员项目活跃日期并集，公司/个人分开合计，个人体系带后缀
     expect(markdown).toContain('## 按体系')
+    expect(markdown).toContain('> 公司 2 天 ｜ 个人 2 天')
     expect(markdown).toContain('| 游戏与竞彩 | 2 | va-lottery-fed |')
     expect(markdown).toContain('| Colorbox | 1 | iceberg |')
+    expect(markdown).toContain('| AI工程（个人） | 1 | daily-code-agent |')
   })
 
   test('renders placeholder when no runs exist', async () => {
@@ -82,6 +89,7 @@ async function makeRunsFixture(): Promise<string> {
         { project: 'va-lottery-fed', system: '游戏与竞彩' },
         { project: 'iceberg', system: 'Colorbox' },
         { project: 'daily-code-agent', system: 'AI工程' },
+        { project: 'hupu-kb', system: '知识库基建' },
       ],
     }),
     'utf8',
@@ -100,6 +108,8 @@ async function makeRunsFixture(): Promise<string> {
         { project: 'va-lottery-fed', text: '', source: 'commit', confidence: 'medium', requirement: '足球前瞻页面优化', importance: 'high' },
         { project: 'iceberg、va-lottery-fed', text: '', source: 'commit', confidence: 'medium', requirement: '足球前瞻页面优化' },
         { project: 'daily-code-agent', text: '', source: 'qa', confidence: 'medium', requirement: '日报统计设计' },
+        // 工具桶伪项目不参与统计
+        { project: 'claude-code', text: '', source: 'qa', confidence: 'low', requirement: '研发问答结论' },
       ],
     }),
     'utf8',
@@ -136,6 +146,7 @@ function makeConfig(root: string): AgentConfig {
     scanRoot: root,
     reportDir: join(root, 'reports'),
     reportTime: '21:00',
+    weeklyReportTime: '09:00',
     timezone: 'Asia/Shanghai',
     llmProvider: 'openai',
     llmBaseUrl: 'https://api.openai.com/v1',
