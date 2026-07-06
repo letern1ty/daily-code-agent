@@ -1,4 +1,5 @@
 import OpenAI from 'openai'
+import { withTimeout } from './async'
 import type { AgentConfig } from './config'
 import type { ProjectInfo, ReportTag, TokenUsage, WorkItem, XlsxCategoryTag } from './types'
 import { inferReportTags } from './reportTags'
@@ -218,15 +219,6 @@ function mergeReportTagLists(a: ReportTag[], b: ReportTag[]): ReportTag[] {
     merged.push(tag)
   }
   return merged.slice(0, 6)
-}
-
-async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
-  return await Promise.race([
-    promise,
-    new Promise<T>((_, reject) => {
-      setTimeout(() => reject(new Error(message)), timeoutMs)
-    }),
-  ])
 }
 
 function buildSummaryPayload(items: WorkItem[], tags: XlsxCategoryTag[], projects: ProjectInfo[]): unknown {
