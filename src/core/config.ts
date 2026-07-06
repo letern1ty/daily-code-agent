@@ -4,10 +4,15 @@ import dotenv from 'dotenv'
 
 dotenv.config()
 
+/** qa-records 缓存默认保留天数。 */
+export const DEFAULT_QA_RECORDS_RETENTION_DAYS = 90
+
 export interface AgentConfig {
   scanRoot: string
   reportDir: string
   reportTime: string
+  /** 周报生成时间（每周一），HH:mm。 */
+  weeklyReportTime: string
   timezone: string
   llmProvider: string
   llmApiKey?: string
@@ -24,6 +29,8 @@ export interface AgentConfig {
   profileDir: string
   tagDir: string
   excludedProjects: string[]
+  /** qa-records 缓存保留天数，超期文件在日报成功后清理，缺省 90。 */
+  qaRecordsRetentionDays?: number
 }
 
 export function getConfig(): AgentConfig {
@@ -32,6 +39,7 @@ export function getConfig(): AgentConfig {
     scanRoot: process.env.SCAN_ROOT ?? '/Users/litianyu/code,/Users/litianyu/personal',
     reportDir: resolve(cwd, process.env.REPORT_DIR ?? './reports'),
     reportTime: process.env.REPORT_TIME ?? '21:00',
+    weeklyReportTime: process.env.WEEKLY_REPORT_TIME ?? '09:00',
     timezone: process.env.TIMEZONE ?? 'Asia/Shanghai',
     llmProvider: process.env.LLM_PROVIDER ?? 'openai',
     llmApiKey: process.env.LLM_API_KEY,
@@ -46,6 +54,7 @@ export function getConfig(): AgentConfig {
     profileDir: resolve(cwd, 'profiles'),
     tagDir: resolve(cwd, 'tags'),
     excludedProjects: splitList(process.env.EXCLUDED_PROJECTS ?? 'daily-code-agent'),
+    qaRecordsRetentionDays: Number(process.env.QA_RECORDS_RETENTION_DAYS) || DEFAULT_QA_RECORDS_RETENTION_DAYS,
   }
 }
 

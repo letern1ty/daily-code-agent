@@ -10,7 +10,8 @@ import { discoverProjects } from './core/discoverProjects'
 import { monthRange, writeProjectStats } from './core/projectStats'
 import { extractAndSaveTags } from './core/report'
 import { runDailyReport } from './core/report'
-import { writeLaunchdPlist } from './core/schedule'
+import { writeLaunchdPlist, writeWeeklyLaunchdPlist } from './core/schedule'
+import { runWeeklyReport } from './core/weeklyReport'
 import { describeTokenUsage } from './core/tokenUsage'
 
 const program = new Command()
@@ -78,14 +79,31 @@ program
   })
 
 program
+  .command('weekly')
+  .description('Generate a weekly summary from daily reports (default: last week)')
+  .option('--date <date>', 'Any date inside the target week (yyyy-MM-dd)')
+  .action(async (options: { date?: string }) => {
+    const result = await runWeeklyReport(getConfig(), options.date)
+    console.log(result.markdown)
+    if (result.degraded) {
+      console.log(`Degraded: ${result.degradedReason ?? 'LLM 浓缩未生效'}`)
+    }
+    console.log(`Weekly report written to ${result.path}`)
+  })
+
+program
   .command('install-schedule')
-  .description('Write a launchd plist for daily 21:00 generation')
+  .description('Write launchd plists for daily report and Monday weekly summary')
   .action(async () => {
-    const path = await writeLaunchdPlist(getConfig())
-    console.log(`Launchd plist written to ${path}`)
+    const config = getConfig()
+    const dailyPath = await writeLaunchdPlist(config)
+    const weeklyPath = await writeWeeklyLaunchdPlist(config)
+    console.log(`Launchd plists written to:\n- ${dailyPath}\n- ${weeklyPath}`)
     console.log('Install with:')
-    console.log(`cp "${path}" "$HOME/Library/LaunchAgents/com.local.daily-code-agent.plist"`)
+    console.log(`cp "${dailyPath}" "$HOME/Library/LaunchAgents/com.local.daily-code-agent.plist"`)
     console.log('launchctl load "$HOME/Library/LaunchAgents/com.local.daily-code-agent.plist"')
+    console.log(`cp "${weeklyPath}" "$HOME/Library/LaunchAgents/com.local.daily-code-agent.weekly.plist"`)
+    console.log('launchctl load "$HOME/Library/LaunchAgents/com.local.daily-code-agent.weekly.plist"')
   })
 
 program
