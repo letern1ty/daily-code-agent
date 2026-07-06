@@ -52,10 +52,12 @@ import type {
   ReportRunMetadata,
   ReportStatus,
   StatusResponse,
+  WeeklyReportRecord,
+  WeeklyWorkStatus,
 } from './core/types'
 import './App.css'
 
-type ActiveTab = 'reports' | 'agent' | 'discoveries' | 'knowledge' | 'settings'
+type ActiveTab = 'reports' | 'weekly' | 'agent' | 'discoveries' | 'knowledge' | 'settings'
 
 type DiscoveryCapability = 'all' | 'tools' | 'workflow' | 'memory' | 'evals' | 'guardrails' | 'coding' | 'product'
 
@@ -69,6 +71,9 @@ const PROJECT_SCOPE_LABELS: Record<ProjectScope, string> = { all: '全部', work
 
 /** QA 归属兜不到真实项目时的工具名桶；这类条目信息量低，不在日报卡片上展示。 */
 const TOOL_FALLBACK_PROJECTS = new Set(['claude-code', 'codex', 'opencode'])
+
+/** 周报确认弹窗「稍后再说」的记忆键；自动弹出、Esc、手动打开三处必须共用同一格式。 */
+const weeklyDismissKey = (from: string) => `daily-code-agent.weekly-confirm-dismissed.${from}`
 
 /** 老日报存在「codex、claude-code」这种合并组，各段全是工具名时同样视为工具桶。 */
 function isToolFallbackProject(project: string): boolean {
@@ -155,6 +160,12 @@ function App() {
   const [reportStatuses, setReportStatuses] = useState<Record<string, ReportStatus>>(() => readStoredReportStatuses())
   const [editingRun, setEditingRun] = useState<ReportRunMetadata | null>(null)
   const [activeTab, setActiveTab] = useState<ActiveTab>('reports')
+  const [weeklyReports, setWeeklyReports] = useState<WeeklyReportRecord[]>([])
+  const [selectedWeeklyFrom, setSelectedWeeklyFrom] = useState<string | null>(null)
+  /** 弹窗确认流锚定的周（from）；null 表示未打开。 */
+  const [weeklyConfirmFrom, setWeeklyConfirmFrom] = useState<string | null>(null)
+  /** 本次确认流中被「跳过」的条目，关闭弹窗后重置。 */
+  const [weeklySkippedIds, setWeeklySkippedIds] = useState<Set<string>>(() => new Set())
   const [calendarYear, setCalendarYear] = useState(() => new Date().getFullYear())
   const [calendarMonth, setCalendarMonth] = useState(() => new Date().getMonth() + 1)
   const [selectedCalendarDate, setSelectedCalendarDate] = useState<string | null>(null)
@@ -568,6 +579,75 @@ function App() {
     }
   }
 
+  function openWeeklyConfirm(from: string) {
+    window.localStorage.removeItem(weeklyDismissKey(from))
+    setWeeklySkippedIds(new Set())
+    setWeeklyConfirmFrom(from)
+  }
+
+  function dismissWeeklyConfirm(markDismissed: boolean) {
+    if (markDismissed && weeklyConfirmFrom) {
+      window.localStorage.setItem(weeklyDismissKey(weeklyConfirmFrom), '1')
+    }
+    setWeeklyConfirmFrom(null)
+  }
+
+  async function updateWeeklyStatus(report: WeeklyReportRecord, id: string, status: WeeklyWorkStatus) {
+    try {
+      const response = await fetch('/api/weekly/status', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ from: report.from, to: report.to, id, status }),
+      })
+      if (!response.ok) {
+        throw new Error(`status ${response.status}`)
+      }
+      setWeeklyReports((current) =>
+        current.map((item) =>
+          item.from === report.from
+            ? { ...item, statusItems: item.statusItems.map((entry) => (entry.id === id ? { ...entry, status } : entry)) }
+            : item,
+        ),
+      )
+    } catch {
+      setMessage('完成状态保存失败，请重试')
+    }
+  }
+
+  const isWeeklyTab = activeTab === 'weekly'
+  useEffect(() => {
+    if (!isWeeklyTab) {
+      return
+    }
+    let active = true
+    void (async () => {
+      try {
+        const response = await fetch('/api/weekly')
+        if (!response.ok) {
+          return
+        }
+        const data = (await response.json()) as { reports: WeeklyReportRecord[] }
+        if (active) {
+          setWeeklyReports(data.reports)
+          // 最新一周有未确认工作线且本周未被「稍后再说」过时，自动弹出确认流
+          const latest = data.reports[0]
+          if (
+            latest?.statusItems.some((item) => !item.status) &&
+            window.localStorage.getItem(weeklyDismissKey(latest.from)) !== '1'
+          ) {
+            setWeeklySkippedIds(new Set())
+            setWeeklyConfirmFrom(latest.from)
+          }
+        }
+      } catch {
+        // 周报列表加载失败不影响其他页面
+      }
+    })()
+    return () => {
+      active = false
+    }
+  }, [isWeeklyTab])
+
   useEffect(() => {
     if (!editing) {
       return
@@ -580,6 +660,23 @@ function App() {
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [editing])
+
+  useEffect(() => {
+    if (!weeklyConfirmFrom) {
+      return
+    }
+    function onKeyDown(event: KeyboardEvent) {
+      if (event.key === 'Escape') {
+        // Esc 等同「稍后再说」，标记后不会立刻被自动弹出逻辑重新打开
+        if (weeklyConfirmFrom) {
+          window.localStorage.setItem(weeklyDismissKey(weeklyConfirmFrom), '1')
+        }
+        setWeeklyConfirmFrom(null)
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [weeklyConfirmFrom])
 
   useEffect(() => {
     let active = true
@@ -623,6 +720,13 @@ function App() {
             onClick={() => setActiveTab('reports')}
           >
             日报
+          </button>
+          <button
+            className={activeTab === 'weekly' ? 'active' : ''}
+            type="button"
+            onClick={() => setActiveTab('weekly')}
+          >
+            周报
           </button>
           <button
             className={activeTab === 'agent' ? 'active' : ''}
@@ -934,6 +1038,163 @@ function App() {
           </Masonry>
         </section>
       </section>
+      ) : null}
+
+      {activeTab === 'weekly' ? (
+        <section className="weeklyPage">
+          <aside className="panel weeklyList" aria-label="周报列表">
+            <div className="panelHeader">
+              <h2>周报</h2>
+              <span>{weeklyReports.length} 份</span>
+            </div>
+            {weeklyReports.length ? (
+              <ul>
+                {weeklyReports.map((report) => {
+                  const activeFrom = selectedWeeklyFrom ?? weeklyReports[0].from
+                  return (
+                    <li key={report.from}>
+                      <button
+                        type="button"
+                        className={activeFrom === report.from ? 'active' : ''}
+                        onClick={() => setSelectedWeeklyFrom(report.from)}
+                      >
+                        <strong>
+                          {report.from.slice(5).replace('-', '/')} ~ {report.to.slice(5).replace('-', '/')}
+                        </strong>
+                        <span>
+                          {report.from.slice(0, 4)} 年{report.degraded ? ' · 规则兜底' : ''}
+                        </span>
+                      </button>
+                    </li>
+                  )
+                })}
+              </ul>
+            ) : (
+              <p className="weeklyEmpty">暂无周报。每周一早上自动生成，也可手动运行 npm run agent -- weekly。</p>
+            )}
+          </aside>
+          {(() => {
+            const current = weeklyReports.find((report) => report.from === (selectedWeeklyFrom ?? weeklyReports[0]?.from))
+            const maxDays = Math.max(1, ...(current?.systemStats.map((stat) => stat.days) ?? []))
+            const chartGroup = (category: 'work' | 'personal') => {
+              const rows = (current?.systemStats ?? []).filter((stat) => stat.category === category)
+              if (!rows.length) {
+                return null
+              }
+              return (
+                <div className="chartGroup" key={category}>
+                  <h3>
+                    {category === 'work' ? '公司' : '个人'}
+                    <span>{current?.categoryDays[category]} 天</span>
+                  </h3>
+                  {rows.map((stat) => (
+                    <div className="chartRow" key={stat.system}>
+                      <span className="chartLabel">{stat.system}</span>
+                      <div className="chartTrack">
+                        <div
+                          className={`chartBar ${category}`}
+                          style={{ width: `${Math.round((stat.days / maxDays) * 100)}%` }}
+                        />
+                      </div>
+                      <span className="chartValue">{stat.days} 天</span>
+                    </div>
+                  ))}
+                </div>
+              )
+            }
+            return (
+              <>
+                <article className="panel weeklyArticle">
+                  {current ? (
+                    <ReactMarkdown>{stripDistributionSection(current.markdown)}</ReactMarkdown>
+                  ) : (
+                    <p className="weeklyEmpty">选择左侧一份周报查看。</p>
+                  )}
+                </article>
+                <div className="weeklySide">
+                  <aside className="panel weeklyChart" aria-label="投入分布图">
+                    <div className="panelHeader">
+                      <h2>投入分布</h2>
+                      {current ? (
+                        <span>
+                          公司 {current.categoryDays.work} 天 · 个人 {current.categoryDays.personal} 天
+                        </span>
+                      ) : null}
+                    </div>
+                    {current?.systemStats.length ? (
+                      <>
+                        {chartGroup('work')}
+                        {chartGroup('personal')}
+                      </>
+                    ) : (
+                      <p className="weeklyEmpty">该周暂无统计数据。</p>
+                    )}
+                  </aside>
+                  <aside className="panel weeklyStatus" aria-label="完成情况确认">
+                    <div className="panelHeader">
+                      <h2>完成情况</h2>
+                      {current ? (
+                        <span>
+                          已确认 {current.statusItems.filter((item) => item.status).length}/{current.statusItems.length}
+                        </span>
+                      ) : null}
+                      {current?.statusItems.length ? (
+                        <button className="confirmOpenBtn" type="button" onClick={() => openWeeklyConfirm(current.from)}>
+                          逐条确认
+                        </button>
+                      ) : null}
+                    </div>
+                    {current?.statusItems.length ? (
+                      <div className="statusRows">
+                        {current.statusItems.map((item) => {
+                          const effective = item.status ?? item.aiGuess
+                          const confirmed = Boolean(item.status)
+                          return (
+                            <div className="statusRow" key={item.id}>
+                              <div className="statusInfo">
+                                <strong>{item.title}</strong>
+                                {item.project ? <span>{item.project}</span> : null}
+                                {!confirmed ? <i className="statusGuessTag">AI预判</i> : null}
+                              </div>
+                              {!confirmed && item.aiReason ? <p className="statusReason">{item.aiReason}</p> : null}
+                              <div className="statusButtons" role="group" aria-label={`${item.title} 完成状态`}>
+                                {(
+                                  [
+                                    ['done', '已完成'],
+                                    ['doing', '进行中'],
+                                    ['undone', '未完成'],
+                                  ] as const
+                                ).map(([value, label]) => (
+                                  <button
+                                    key={value}
+                                    type="button"
+                                    className={[
+                                      'statusBtn',
+                                      value,
+                                      effective === value ? 'active' : '',
+                                      effective === value && !confirmed ? 'guessed' : '',
+                                    ]
+                                      .filter(Boolean)
+                                      .join(' ')}
+                                    onClick={() => void updateWeeklyStatus(current, item.id, value)}
+                                  >
+                                    {label}
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
+                          )
+                        })}
+                      </div>
+                    ) : (
+                      <p className="weeklyEmpty">该周暂无工作线条目。</p>
+                    )}
+                  </aside>
+                </div>
+              </>
+            )
+          })()}
+        </section>
       ) : null}
 
       {activeTab === 'agent' ? (
@@ -1437,6 +1698,100 @@ function App() {
           </div>
         </section>
       ) : null}
+
+      {weeklyConfirmFrom ? (() => {
+        const target = weeklyReports.find((report) => report.from === weeklyConfirmFrom)
+        if (!target) {
+          return null
+        }
+        const total = target.statusItems.length
+        const confirmedCount = target.statusItems.filter((item) => item.status).length
+        const pending = target.statusItems.filter((item) => !item.status && !weeklySkippedIds.has(item.id))
+        const item = pending[0]
+        return (
+          <div className="modalBackdrop" role="presentation">
+            <section className="panel weeklyConfirmModal" role="dialog" aria-label="周报完成情况确认">
+              <header className="confirmHeader">
+                <div>
+                  <h2>完成情况确认</h2>
+                  <span className="confirmRange">
+                    {target.from} ~ {target.to}
+                  </span>
+                </div>
+                <span className="confirmProgress">
+                  已确认 {confirmedCount}/{total}
+                </span>
+              </header>
+              {item ? (
+                <>
+                  <div className="confirmItem">
+                    <div className="statusInfo">
+                      <strong>{item.title}</strong>
+                      {item.project ? <span>{item.project}</span> : null}
+                      <i className="confirmSectionTag">{item.section === 'highlight' ? '本周重点' : '其他进展'}</i>
+                    </div>
+                    <p className="confirmGuess">
+                      AI 预判：
+                      <em className={`guess ${item.aiGuess}`}>
+                        {item.aiGuess === 'done' ? '已完成' : item.aiGuess === 'undone' ? '未完成' : '进行中'}
+                      </em>
+                    </p>
+                    <p className="statusReason">{item.aiReason}</p>
+                    {item.evidence?.length ? (
+                      <ul className="confirmEvidence">
+                        {item.evidence.map((entry) => (
+                          <li key={entry}>{entry}</li>
+                        ))}
+                      </ul>
+                    ) : null}
+                  </div>
+                  <div className="confirmActions" role="group" aria-label="选择完成状态">
+                    {(
+                      [
+                        ['done', '已完成'],
+                        ['doing', '进行中'],
+                        ['undone', '未完成'],
+                      ] as const
+                    ).map(([value, label]) => (
+                      <button
+                        key={value}
+                        type="button"
+                        className={`statusBtn big ${value} ${item.aiGuess === value ? 'suggested' : ''}`}
+                        onClick={() => void updateWeeklyStatus(target, item.id, value)}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                  <footer className="confirmFooter">
+                    <button
+                      type="button"
+                      onClick={() => setWeeklySkippedIds((current) => new Set([...current, item.id]))}
+                    >
+                      跳过这条
+                    </button>
+                    <button type="button" onClick={() => dismissWeeklyConfirm(true)}>
+                      稍后再说
+                    </button>
+                  </footer>
+                </>
+              ) : (
+                <>
+                  <p className="confirmDone">
+                    本周工作线已全部处理：已确认 {confirmedCount}/{total}
+                    {weeklySkippedIds.size ? `，跳过 ${weeklySkippedIds.size} 条（可在右侧面板随时补标）` : ''}。
+                  </p>
+                  <footer className="confirmFooter">
+                    <button type="button" onClick={() => dismissWeeklyConfirm(true)}>
+                      完成
+                    </button>
+                  </footer>
+                </>
+              )}
+            </section>
+          </div>
+        )
+      })() : null}
 
       {editing ? (
         <div className="modalBackdrop" role="presentation">
@@ -3183,6 +3538,11 @@ function parseDailyReport(markdown: string): ReportProjectSection[] {
       modules: parseModules(body),
     }
   })
+}
+
+/** 周报正文不再展示「投入分布」小节（右侧图表已承载），markdown 文件本身保留完整内容。 */
+function stripDistributionSection(markdown: string): string {
+  return `${markdown.replace(/\n## 投入分布[\s\S]*?(?=\n## |$)/, '').trimEnd()}\n`
 }
 
 /** 卡片列表只显示干净标题；重点标记 🔴 保留在 markdown 与详情弹窗中。 */
