@@ -83,6 +83,12 @@ describe('resolveQaProject', () => {
     expect(resolveQaProject({ cwd: '/Users/litianyu/code/colorbox-ai' }, projects, scanRoots)).toBe('colorbox-ai')
   })
 
+  test('rejects Codex Desktop temporary workspaces in cwd fallback', () => {
+    expect(
+      resolveQaProject({ cwd: join(homedir(), 'Documents/Codex/2026-06-29/zhe-g') }, projects, scanRoots),
+    ).toBeUndefined()
+  })
+
   test('maps knowledge-base cwd to hupu-kb instead of the directory basename', () => {
     expect(resolveQaProject({ cwd: join(homedir(), 'Documents/Obsidian Vault') }, projects, scanRoots)).toBe('hupu-kb')
     expect(resolveQaProject({ cwd: join(homedir(), '.hupu-kb/maintenance') }, projects, scanRoots)).toBe('hupu-kb')

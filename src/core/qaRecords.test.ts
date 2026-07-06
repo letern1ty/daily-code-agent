@@ -1,9 +1,10 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { describe, expect, test } from 'vitest'
 import type { AgentConfig } from './config'
-import { classifyQaUsefulness, getQaRecords, refreshQaRecords } from './qaRecords'
+import { classifyQaUsefulness, getQaRecords, pruneQaRecords, refreshQaRecords } from './qaRecords'
 
 describe('qaRecords', () => {
   test('refreshes Codex task records with token_count and useful summary', async () => {
@@ -287,6 +288,48 @@ describe('qaRecords', () => {
       tokenUsage: { allTokens: 12 },
     })
   })
+
+  test('prunes qa-records older than default 90-day retention without touching runs', async () => {
+    const root = join(tmpdir(), `qa-prune-${Date.now()}`)
+    const qaDir = join(root, '.data', 'qa-records')
+    const runsDir = join(root, '.data', 'runs')
+    await mkdir(qaDir, { recursive: true })
+    await mkdir(runsDir, { recursive: true })
+    await writeFile(join(qaDir, '2026-03-17.json'), '{"records":[]}', 'utf8')
+    await writeFile(join(qaDir, '2026-03-18.json'), '{"records":[]}', 'utf8')
+    await writeFile(join(qaDir, '2026-06-16.json'), '{"records":[]}', 'utf8')
+    await writeFile(join(qaDir, 'notes.txt'), 'keep', 'utf8')
+    await writeFile(join(runsDir, '2026-03-17.json'), '{}', 'utf8')
+
+    // 2026-06-16 往前 90 天是 2026-03-18：更早的删，刚好在保留期边界上的留
+    const removed = await pruneQaRecords(makeConfig(root), '2026-06-16')
+
+    expect(removed).toEqual(['2026-03-17.json'])
+    expect(existsSync(join(qaDir, '2026-03-17.json'))).toBe(false)
+    expect(existsSync(join(qaDir, '2026-03-18.json'))).toBe(true)
+    expect(existsSync(join(qaDir, '2026-06-16.json'))).toBe(true)
+    // 非日期命名文件与 .data/runs（统计表依赖）都不能被清理
+    expect(existsSync(join(qaDir, 'notes.txt'))).toBe(true)
+    expect(existsSync(join(runsDir, '2026-03-17.json'))).toBe(true)
+  })
+
+  test('prunes qa-records with configured retention days', async () => {
+    const root = join(tmpdir(), `qa-prune-custom-${Date.now()}`)
+    const qaDir = join(root, '.data', 'qa-records')
+    await mkdir(qaDir, { recursive: true })
+    await writeFile(join(qaDir, '2026-06-08.json'), '{"records":[]}', 'utf8')
+    await writeFile(join(qaDir, '2026-06-09.json'), '{"records":[]}', 'utf8')
+
+    const removed = await pruneQaRecords({ ...makeConfig(root), qaRecordsRetentionDays: 7 }, '2026-06-16')
+
+    expect(removed).toEqual(['2026-06-08.json'])
+    expect(existsSync(join(qaDir, '2026-06-09.json'))).toBe(true)
+  })
+
+  test('prune is a no-op when qa-records directory does not exist', async () => {
+    const root = join(tmpdir(), `qa-prune-missing-${Date.now()}`)
+    await expect(pruneQaRecords(makeConfig(root), '2026-06-16')).resolves.toEqual([])
+  })
 })
 
 function makeConfig(root: string): AgentConfig {
@@ -294,6 +337,7 @@ function makeConfig(root: string): AgentConfig {
     scanRoot: root,
     reportDir: join(root, 'reports'),
     reportTime: '21:00',
+    weeklyReportTime: '09:00',
     timezone: 'Asia/Shanghai',
     llmProvider: 'openai',
     llmBaseUrl: 'https://api.openai.com/v1',

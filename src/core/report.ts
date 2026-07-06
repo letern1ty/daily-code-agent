@@ -8,7 +8,7 @@ import { discoverProjects } from './discoverProjects'
 import { collectGitWork } from './gitCollect'
 import { createProjectProfiles } from './profiles'
 import { refreshMonthlyProjectStats } from './projectStats'
-import { getQaRecords, refreshQaRecords } from './qaRecords'
+import { getQaRecords, pruneQaRecords, refreshQaRecords } from './qaRecords'
 import { listDailyReports } from './reportHistory'
 import { renderDailyMarkdown } from './renderMarkdown'
 import { collectSnapshotWork } from './snapshotCollect'
@@ -123,6 +123,12 @@ export async function runDailyReport(config: AgentConfig, date = format(new Date
     await refreshMonthlyProjectStats(config, date)
   } catch (error) {
     console.warn('[daily-code-agent] refreshMonthlyProjectStats failed:', error instanceof Error ? error.message : error)
+  }
+  // 日报成功后清理超过保留期的 qa-records 缓存，清理失败同样不影响日报本身。
+  try {
+    await pruneQaRecords(config, date)
+  } catch (error) {
+    console.warn('[daily-code-agent] pruneQaRecords failed:', error instanceof Error ? error.message : error)
   }
 
   return { date, projects: profiledProjects, tags, reportTags, tokenUsage, summaryTokenUsage, items, markdown, reportPath }
@@ -302,6 +308,8 @@ function dominantProjectFromPaths(
 export const KB_PROJECT_NAME = 'hupu-kb'
 const KB_ROOT = join(homedir(), '.hupu-kb')
 const OBSIDIAN_ROOT = join(homedir(), 'Documents/Obsidian Vault')
+/** Codex Desktop 的临时会话工作区根目录，其子目录名（如 zhe-g/new-chat）不是项目。 */
+const CODEX_WORKSPACE_ROOT = join(homedir(), 'Documents/Codex')
 
 /** 项目归属优先级：已发现项目路径前缀 → 扫描根一级子目录名 → ~/.hupu-kb 归 hupu-kb → Obsidian 文件按「项目名-」前缀归属（vault 命名约定），匹配不上算知识库维护。 */
 function projectFromPath(path: string, projects: ProjectInfo[], scanRoots: string[]): string | undefined {
@@ -353,6 +361,10 @@ function resolveProjectFromCwd(cwd: string | undefined, projects: ProjectInfo[])
   }
   // 隐藏目录内部的会话（如 ~/.claude/skills）不是项目工作区，basename 不可信
   if (normalized.includes('/.')) {
+    return undefined
+  }
+  // Codex Desktop 临时工作区（~/Documents/Codex/<日期>/<会话名>）不是项目
+  if (normalized === CODEX_WORKSPACE_ROOT || normalized.startsWith(`${CODEX_WORKSPACE_ROOT}/`)) {
     return undefined
   }
   const base = normalized.split('/').filter(Boolean).pop()

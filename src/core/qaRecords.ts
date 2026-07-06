@@ -1,12 +1,12 @@
-import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises'
+import { mkdir, readdir, readFile, unlink, writeFile } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { homedir } from 'node:os'
 import { join, relative } from 'node:path'
 import { promisify } from 'node:util'
-import { addDays } from 'date-fns'
-import type { AgentConfig } from './config'
+import { addDays, format, subDays } from 'date-fns'
+import { DEFAULT_QA_RECORDS_RETENTION_DAYS, type AgentConfig } from './config'
 import type { QaRecord, QaRecordsResult, QaRecordsSummary, QaTokenUsage, QaTool } from './types'
 
 const execFileAsync = promisify(execFile)
@@ -87,6 +87,30 @@ export async function refreshQaRecords(
 
 export async function getQaRecords(config: AgentConfig, date: string): Promise<QaRecordsResult> {
   return buildQaRecordsResult(date, (await readQaRecordFile(config, date)).records)
+}
+
+/**
+ * 清理超过保留期的 qa-records 缓存文件，返回删除的文件名。
+ * 历史文件仅在生成对应日期日报时被 refreshQaRecords 当缓存读写，日报和统计都不会回读，超期即可安全删除；
+ * 只处理 qa-records 目录下 `YYYY-MM-DD.json` 命名的文件——.data/runs 被统计表依赖，绝不能在这里清理。
+ */
+export async function pruneQaRecords(config: AgentConfig, date: string): Promise<string[]> {
+  const retentionDays = config.qaRecordsRetentionDays ?? DEFAULT_QA_RECORDS_RETENTION_DAYS
+  const dir = join(config.dataDir, 'qa-records')
+  if (!existsSync(dir)) {
+    return []
+  }
+  const cutoff = format(subDays(new Date(`${date}T00:00:00`), retentionDays), 'yyyy-MM-dd')
+  const removed: string[] = []
+  for (const entry of await readdir(dir)) {
+    const matched = /^(\d{4}-\d{2}-\d{2})\.json$/.exec(entry)
+    if (!matched || matched[1] >= cutoff) {
+      continue
+    }
+    await unlink(join(dir, entry))
+    removed.push(entry)
+  }
+  return removed.sort()
 }
 
 export function classifyQaUsefulness(
