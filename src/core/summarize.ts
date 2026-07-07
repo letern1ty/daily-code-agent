@@ -1,5 +1,5 @@
 import OpenAI from 'openai'
-import { withTimeout } from './async'
+import { LLM_RETRY_DELAYS_MS, retryWithBackoff, withTimeout } from './async'
 import type { AgentConfig } from './config'
 import type { ProjectInfo, ReportTag, TokenUsage, WorkItem, XlsxCategoryTag } from './types'
 import { inferReportTags } from './reportTags'
@@ -78,10 +78,15 @@ export async function summarizeWorkItems(
   const codeItems = items.filter((item) => item.source !== 'qa')
   const qaItems = items.filter((item) => item.source === 'qa')
 
-  const [codeResult, qaResult] = await Promise.all([
-    summarizePass(codeItems, tags, config, projects, { systemPrompt: CODE_SYSTEM_PROMPT, defaultSource: 'commit' }),
-    summarizePass(qaItems, tags, config, projects, { systemPrompt: QA_SYSTEM_PROMPT, defaultSource: 'qa' }),
-  ])
+  // 串行而非并行：两路同时打 LLM 会放大账户级限流（429）的命中概率，日报是后台任务不差这点时间
+  const codeResult = await summarizePass(codeItems, tags, config, projects, {
+    systemPrompt: CODE_SYSTEM_PROMPT,
+    defaultSource: 'commit',
+  })
+  const qaResult = await summarizePass(qaItems, tags, config, projects, {
+    systemPrompt: QA_SYSTEM_PROMPT,
+    defaultSource: 'qa',
+  })
 
   return {
     items: [...codeResult.items, ...qaResult.items],
@@ -123,19 +128,25 @@ async function summarizePass(
       apiKey: config.llmApiKey,
       baseURL: config.llmBaseUrl,
     })
-    const response = await withTimeout(
-      client.chat.completions.create({
-        model: config.llmModel,
-        temperature: 0.15,
-        // 强制合法 JSON，避免模型输出截断/未转义引号导致解析失败回退兜底。
-        response_format: { type: 'json_object' },
-        messages: [
-          { role: 'system', content: options.systemPrompt },
-          { role: 'user', content: JSON.stringify(requestPayload) },
-        ],
-      }),
-      config.llmTimeoutMs,
-      `summary model timeout after ${config.llmTimeoutMs}ms`,
+    // 429 限流/偶发超时用退避重试兜住，避免一次失败就把当天日报降级成规则占位
+    const response = await retryWithBackoff(
+      () =>
+        withTimeout(
+          client.chat.completions.create({
+            model: config.llmModel,
+            temperature: 0.15,
+            // 强制合法 JSON，避免模型输出截断/未转义引号导致解析失败回退兜底。
+            response_format: { type: 'json_object' },
+            messages: [
+              { role: 'system', content: options.systemPrompt },
+              { role: 'user', content: JSON.stringify(requestPayload) },
+            ],
+          }),
+          config.llmTimeoutMs,
+          `summary model timeout after ${config.llmTimeoutMs}ms`,
+        ),
+      LLM_RETRY_DELAYS_MS,
+      '日报汇总',
     )
     const content = response.choices[0]?.message.content ?? '{"items":[],"reportTags":[]}'
     const parsed = parseSummaryJson(content) as {

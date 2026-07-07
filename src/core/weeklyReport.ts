@@ -2,7 +2,7 @@ import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import OpenAI from 'openai'
 import { addDays, format, startOfWeek } from 'date-fns'
-import { withTimeout } from './async'
+import { LLM_RETRY_DELAYS_MS, retryWithBackoff, withTimeout } from './async'
 import type { AgentConfig } from './config'
 import { collectProjectStats } from './projectStats'
 import type { ProjectStatsResult } from './projectStats'
@@ -178,18 +178,23 @@ async function summarizeWeekly(
     })),
     dailyReports: dailies,
   }
-  const response = await withTimeout(
-    client.chat.completions.create({
-      model: config.llmModel,
-      temperature: 0.2,
-      messages: [
-        { role: 'system', content: WEEKLY_SYSTEM_PROMPT },
-        { role: 'user', content: JSON.stringify(payload) },
-      ],
-    }),
-    config.llmTimeoutMs,
-    `weekly summary timeout after ${config.llmTimeoutMs}ms`,
-  )
+  const response = await retryWithBackoff(
+    () =>
+      withTimeout(
+      client.chat.completions.create({
+        model: config.llmModel,
+        temperature: 0.2,
+        messages: [
+          { role: 'system', content: WEEKLY_SYSTEM_PROMPT },
+          { role: 'user', content: JSON.stringify(payload) },
+        ],
+      }),
+        config.llmTimeoutMs,
+        `weekly summary timeout after ${config.llmTimeoutMs}ms`,
+      ),
+    LLM_RETRY_DELAYS_MS,
+    '周报浓缩',
+    )
   const content = normalizeWeeklyLlmContent(response.choices[0]?.message.content ?? '')
   if (!content.startsWith('# 周报')) {
     throw new Error('周报模型未返回预期格式')
@@ -216,19 +221,24 @@ async function suggestWeeklyStatuses(
     items: items.map(({ id, title, project, section }) => ({ id, title, project, section })),
     dailyReports: dailies,
   }
-  const response = await withTimeout(
-    client.chat.completions.create({
-      model: config.llmModel,
-      temperature: 0.1,
-      response_format: { type: 'json_object' },
-      messages: [
-        { role: 'system', content: STATUS_SYSTEM_PROMPT },
-        { role: 'user', content: JSON.stringify(payload) },
-      ],
-    }),
-    config.llmTimeoutMs,
-    `weekly status suggestion timeout after ${config.llmTimeoutMs}ms`,
-  )
+  const response = await retryWithBackoff(
+    () =>
+      withTimeout(
+      client.chat.completions.create({
+        model: config.llmModel,
+        temperature: 0.1,
+        response_format: { type: 'json_object' },
+        messages: [
+          { role: 'system', content: STATUS_SYSTEM_PROMPT },
+          { role: 'user', content: JSON.stringify(payload) },
+        ],
+      }),
+        config.llmTimeoutMs,
+        `weekly status suggestion timeout after ${config.llmTimeoutMs}ms`,
+      ),
+    LLM_RETRY_DELAYS_MS,
+    '周报状态评估',
+    )
   const content = response.choices[0]?.message.content
   if (!content) {
     // 抛出让调用方 warn 并保留关键词预判，而不是静默无增强

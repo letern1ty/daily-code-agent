@@ -1,5 +1,53 @@
 import { describe, expect, test } from 'vitest'
-import { withTimeout } from './async'
+import { retryWithBackoff, withTimeout } from './async'
+
+describe('retryWithBackoff', () => {
+  test('retries per delay entry and returns the first success', async () => {
+    let calls = 0
+    const result = await retryWithBackoff(
+      async () => {
+        calls += 1
+        if (calls < 3) {
+          throw new Error('429 rate limited')
+        }
+        return 'ok'
+      },
+      [10, 10],
+      'test',
+    )
+    expect(result).toBe('ok')
+    expect(calls).toBe(3)
+  })
+
+  test('throws the last error after exhausting retries', async () => {
+    let calls = 0
+    await expect(
+      retryWithBackoff(
+        async () => {
+          calls += 1
+          throw new Error(`fail ${calls}`)
+        },
+        [10],
+        'test',
+      ),
+    ).rejects.toThrow('fail 2')
+  })
+
+  test('empty delays means a single attempt', async () => {
+    let calls = 0
+    await expect(
+      retryWithBackoff(
+        async () => {
+          calls += 1
+          throw new Error('boom')
+        },
+        [],
+        'test',
+      ),
+    ).rejects.toThrow('boom')
+    expect(calls).toBe(1)
+  })
+})
 
 describe('withTimeout', () => {
   test('resolves with the promise value and clears the timer immediately', async () => {

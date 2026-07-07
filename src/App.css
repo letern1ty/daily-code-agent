@@ -2738,6 +2738,20 @@ button:hover {
   white-space: nowrap;
 }
 
+/* LLM 汇总降级为规则兜底的日报，卡片上必须可见，提示用户重新生成 */
+.degradedTag {
+  flex: 0 0 auto;
+  margin-right: auto;
+  padding: 1px 6px;
+  border: 1px dashed rgba(214, 158, 46, 0.6);
+  border-radius: 5px;
+  background: #fdf6e8;
+  color: #b7791f;
+  font-size: 10px;
+  font-style: normal;
+  font-weight: 800;
+}
+
 .matchReason {
   margin: -2px 0 8px;
   color: #4f745f;

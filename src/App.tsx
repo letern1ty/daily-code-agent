@@ -1035,6 +1035,11 @@ function App() {
                 >
                   <header className="dayCardHeader">
                     <time>{dailyReport.date}</time>
+                    {dailyReport.markdown.includes('规则兜底') ? (
+                      <i className="degradedTag" title="本次为规则兜底（LLM 汇总未生效），标题为占位文案，建议重新生成日报">
+                        兜底
+                      </i>
+                    ) : null}
                     <span
                       className="dayCardMeta"
                       title={dailyReport.tokenUsage ? formatTokenUsageTitle(dailyReport.tokenUsage) : undefined}
