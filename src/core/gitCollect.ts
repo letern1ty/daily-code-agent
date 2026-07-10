@@ -29,8 +29,11 @@ async function collectCommits(project: ProjectInfo, date: string, config?: Agent
   const since = `${date} 00:00:00`
   const until = `${date} 23:59:59`
   const allowedAuthorEmails = await resolveAuthorEmails(project.path, config)
+  // --branches 扫全部本地分支：当天在 A 分支提交、晚上生成日报时已切到 B 分支的情况
+  // 只走 HEAD 会漏掉整天的提交（作者过滤足以挡住协作分支上他人的提交）
   const { stdout } = await git(project.path, [
     'log',
+    '--branches',
     `--since=${since}`,
     `--until=${until}`,
     '--pretty=format:%H%x1f%ae%x1f%s',

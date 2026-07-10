@@ -30,6 +30,28 @@ describe('collectGitWork', () => {
     expect(items.map((item) => item.text)).toEqual(['完成内容标注入口'])
   })
 
+  test('collects commits from non-checked-out local branches', async () => {
+    const root = join(tmpdir(), `daily-code-agent-git-branches-${Date.now()}`)
+    await mkdir(root, { recursive: true })
+    await execFileAsync('git', ['init', '-b', 'main'], { cwd: root })
+    await execFileAsync('git', ['config', 'user.email', 'litianyu@hupu.com'], { cwd: root })
+    await execFileAsync('git', ['config', 'user.name', '李天宇'], { cwd: root })
+
+    await commit(root, 'base.txt', 'base', 'chore: 初始化', 'litianyu@hupu.com', '李天宇')
+    // 白天在 feature 分支提交，晚上生成日报时已切到另一条新分支（复现 7-09 漏采场景）
+    await execFileAsync('git', ['checkout', '-b', 'feat-home-revamp'], { cwd: root })
+    await commit(root, 'home.txt', 'home', 'feat: 首页四大板块改版', 'litianyu@hupu.com', '李天宇')
+    await execFileAsync('git', ['checkout', '-b', 'feat-liveroom', 'main'], { cwd: root })
+
+    const items = await collectGitWork(
+      { name: 'demo', path: root, kind: 'git', category: 'work' },
+      '2026-06-04',
+      { authorEmails: ['litianyu@hupu.com'] } as AgentConfig,
+    )
+
+    expect(items.map((item) => item.text)).toContain('首页四大板块改版')
+  })
+
   test('keeps non-ascii commit file paths unescaped despite core.quotepath', async () => {
     const root = join(tmpdir(), `daily-code-agent-git-quotepath-${Date.now()}`)
     await mkdir(join(root, 'docs'), { recursive: true })
