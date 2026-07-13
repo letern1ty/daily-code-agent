@@ -8,8 +8,7 @@ import { readChromaRecords } from './core/chromaSqlite'
 import { getConfig } from './core/config'
 import { discoverProjects } from './core/discoverProjects'
 import { monthRange, writeProjectStats } from './core/projectStats'
-import { extractAndSaveTags } from './core/report'
-import { runDailyReport } from './core/report'
+import { extractAndSaveTags, healDegradedReports, runDailyReport } from './core/report'
 import { writeLaunchdPlist, writeWeeklyLaunchdPlist } from './core/schedule'
 import { runWeeklyReport } from './core/weeklyReport'
 import { describeTokenUsage } from './core/tokenUsage'
@@ -59,6 +58,21 @@ program
     console.log(
       `Discoveries refreshed: +${lastRefresh?.added ?? 0} new, ${lastRefresh?.updated ?? 0} updated, ${dashboard.stats.total} total`,
     )
+  })
+
+program
+  .command('heal')
+  .description('Regenerate recent rule-fallback (degraded) daily reports')
+  .option('--days <n>', 'How many past days to scan', '7')
+  .action(async (options: { days?: string }) => {
+    const results = await healDegradedReports(getConfig(), Number(options.days) || 7)
+    if (!results.length) {
+      console.log('No degraded reports found.')
+      return
+    }
+    for (const result of results) {
+      console.log(`${result.date}: ${result.healed ? 'healed' : 'still degraded'}`)
+    }
   })
 
 program

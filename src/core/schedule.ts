@@ -19,7 +19,7 @@ export async function writeLaunchdPlist(config: AgentConfig): Promise<string> {
   <array>
     <string>/bin/zsh</string>
     <string>-lc</string>
-    <string>export PATH=/Users/litianyu/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin; cd ${escapeXml(projectRoot)} &amp;&amp; npm run agent -- report; npm run agent -- discover</string>
+    <string>export PATH=/Users/litianyu/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin; cd ${escapeXml(projectRoot)} &amp;&amp; npm run agent -- heal; npm run agent -- report; npm run agent -- discover</string>
   </array>
   <key>StartCalendarInterval</key>
   <dict>

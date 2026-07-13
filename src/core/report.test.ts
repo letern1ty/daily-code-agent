@@ -1,8 +1,27 @@
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, test } from 'vitest'
-import { resolveQaProject } from './report'
+import { resolveQaProject, shouldPreserveExisting } from './report'
 import type { ProjectInfo } from './types'
+
+describe('shouldPreserveExisting', () => {
+  const goodReport = '# 2026-07-10\n\n## demo\n\n### 需求\n- 进度：完成'
+  const degradedReport = '# 2026-07-10\n\n> ⚠️ 本次为规则兜底\n\n## demo\n\n- 进度：占位'
+
+  test('preserves an existing non-degraded report when the new run degrades', () => {
+    expect(shouldPreserveExisting(goodReport, true)).toBe(true)
+  })
+
+  test('allows overwrite when the new run is healthy', () => {
+    expect(shouldPreserveExisting(goodReport, false)).toBe(false)
+    expect(shouldPreserveExisting(goodReport, undefined)).toBe(false)
+  })
+
+  test('allows overwrite when the existing report is itself degraded or empty', () => {
+    expect(shouldPreserveExisting(degradedReport, true)).toBe(false)
+    expect(shouldPreserveExisting('', true)).toBe(false)
+  })
+})
 
 const projects: ProjectInfo[] = [
   { name: 'va-lottery-fed', path: '/Users/litianyu/code/va-lottery-fed', kind: 'git', category: 'work' },
