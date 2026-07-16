@@ -1,6 +1,7 @@
 import express from 'express'
 import { getConfig } from '../core/config'
 import { discoverProjects } from '../core/discoverProjects'
+import { loadOkr } from '../core/okr'
 import { loadMergedSystems, loadProjectSystems } from '../core/projectSystems'
 import { createProjectProfiles } from '../core/profiles'
 import { getTodayInTimezone } from '../core/codingTokenUsage'
@@ -16,8 +17,6 @@ import { getQaRecords, refreshQaRecords } from '../core/qaRecords'
 import { getDailyRunMetadata, listDailyReports, saveDailyReport } from '../core/reportHistory'
 import { writeLaunchdPlist } from '../core/schedule'
 import { listWeeklyReports } from '../core/weeklyReport'
-import { saveWeeklyStatus, WEEKLY_WORK_STATUSES } from '../core/weeklyStatus'
-import type { WeeklyWorkStatus } from '../core/types'
 import { createKbDashboardData, findKbRecord } from '../core/kbDashboard'
 import { answerDailyAgentChat } from '../core/chatAgent'
 import {
@@ -69,26 +68,8 @@ app.get('/api/weekly', async (_request, response) => {
   response.json({ reports: await listWeeklyReports(getConfig()) })
 })
 
-app.post('/api/weekly/status', async (request, response) => {
-  const { from, to, id, status } = request.body as { from?: string; to?: string; id?: string; status?: WeeklyWorkStatus }
-  const datePattern = /^\d{4}-\d{2}-\d{2}$/
-  // id 是 12 位 hex 哈希；严格校验避免 __proto__/constructor 这类键污染状态对象
-  const idPattern = /^[0-9a-f]{12}$/
-  if (
-    !from ||
-    !to ||
-    !datePattern.test(from) ||
-    !datePattern.test(to) ||
-    !id ||
-    !idPattern.test(id) ||
-    !status ||
-    !WEEKLY_WORK_STATUSES.includes(status)
-  ) {
-    response.status(400).json({ error: 'from/to/id/status 参数不合法' })
-    return
-  }
-  await saveWeeklyStatus(getConfig(), { from, to }, id, status)
-  response.json({ ok: true })
+app.get('/api/okr', async (_request, response) => {
+  response.json({ okr: await loadOkr(getConfig()) })
 })
 
 app.get('/api/reports', async (_request, response) => {

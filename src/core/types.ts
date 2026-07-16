@@ -137,22 +137,25 @@ export interface WeeklySystemStat {
   category: ProjectCategory
 }
 
-export type WeeklyWorkStatus = 'done' | 'doing' | 'undone'
-
-/** 周报工作线的完成状态条目：AI 预判仅供参考，用户点选确认后才写入 status。 */
-export interface WeeklyStatusItem {
+/** 季度 OKR（.data/okr.json，本地数据不入库）。 */
+export interface OkrKeyResult {
   id: string
   title: string
-  project?: string
-  section: 'highlight' | 'other'
-  /** 规则预判（阻断类关键词优先于完成类），展示层用虚线样式区分。 */
-  aiGuess: WeeklyWorkStatus
-  /** 预判依据与确认建议（如「检测到『止步』，疑似受阻——确认是否顺延下周」）。 */
-  aiReason: string
-  /** 预判引用的日报证据（生成周报时由 LLM 摘取，如「7/2 日报：CI 构建修复完成」）。 */
-  evidence?: string[]
-  /** 用户确认后的状态；未确认为 undefined，统计只计入已确认条目。 */
-  status?: WeeklyWorkStatus
+  /** 本季度新做的方向（区别于延续性 KR）。 */
+  isNew?: boolean
+}
+
+export interface OkrObjective {
+  id: string
+  title: string
+  /** 承诺型/挑战型等。 */
+  type?: string
+  keyResults: OkrKeyResult[]
+}
+
+export interface OkrData {
+  quarter: string
+  objectives: OkrObjective[]
 }
 
 /** reports/weekly/<from>_<to>.md 的列表项，GET /api/weekly 返回（按周起始日期倒序）。 */
@@ -166,8 +169,6 @@ export interface WeeklyReportRecord {
   systemStats: WeeklySystemStat[]
   /** 公司/个人投入天数（活跃日期并集）。 */
   categoryDays: Record<ProjectCategory, number>
-  /** 工作线完成状态清单（AI 预判 + 用户确认）。 */
-  statusItems: WeeklyStatusItem[]
 }
 
 export type QaTool = 'codex' | 'claude-code' | 'opencode'

@@ -3092,6 +3092,76 @@ button:hover {
   padding: 14px;
 }
 
+.okrPanel {
+  display: grid;
+  gap: 10px;
+  padding: 14px;
+}
+
+.okrObjective {
+  display: grid;
+  gap: 7px;
+}
+
+.okrTitle {
+  margin: 0;
+  color: #19291f;
+  font-size: 12px;
+  font-weight: 800;
+  line-height: 1.5;
+}
+
+.okrTitle strong {
+  margin-right: 5px;
+  color: #2c5a44;
+  font-weight: 900;
+}
+
+.okrTypeTag {
+  margin-right: 5px;
+  padding: 0 5px;
+  border-radius: 5px;
+  background: #eef3ee;
+  color: #6a7b72;
+  font-size: 9px;
+  font-style: normal;
+  font-weight: 800;
+}
+
+.okrKrList {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding: 0 0 0 2px;
+  list-style: none;
+}
+
+.okrKrList li {
+  padding-left: 12px;
+  border-left: 3px solid rgba(16, 185, 129, 0.45);
+  color: #4b5a51;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1.5;
+}
+
+.okrKrList strong {
+  margin-right: 5px;
+  color: #0e6f4f;
+  font-weight: 900;
+}
+
+.okrNewTag {
+  margin-right: 5px;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: rgba(220, 107, 90, 0.12);
+  color: #c05a4a;
+  font-size: 9px;
+  font-style: normal;
+  font-weight: 800;
+}
+
 .chartGroup {
   display: grid;
   gap: 7px;
@@ -3156,357 +3226,6 @@ button:hover {
   font-weight: 800;
   text-align: right;
   white-space: nowrap;
-}
-
-.weeklyStatus {
-  display: grid;
-  gap: 10px;
-  padding: 14px;
-}
-
-.statusRows {
-  display: grid;
-  gap: 10px;
-}
-
-.statusRow {
-  display: grid;
-  gap: 6px;
-  padding-bottom: 10px;
-  border-bottom: 1px dashed rgba(23, 32, 27, 0.08);
-}
-
-.statusRow:last-child {
-  padding-bottom: 0;
-  border-bottom: 0;
-}
-
-.statusInfo {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-}
-
-.statusInfo strong {
-  color: #19291f;
-  font-size: 12px;
-  font-weight: 850;
-}
-
-.statusInfo span {
-  color: #90a097;
-  font-size: 10px;
-  font-weight: 800;
-}
-
-.statusGuessTag {
-  padding: 0 5px;
-  border: 1px dashed rgba(74, 107, 138, 0.5);
-  border-radius: 5px;
-  color: #4a6b8a;
-  font-size: 9px;
-  font-style: normal;
-  font-weight: 800;
-}
-
-.statusReason {
-  margin: -2px 0 0;
-  color: #8a978f;
-  font-size: 10px;
-  font-weight: 700;
-  line-height: 1.4;
-}
-
-.statusButtons {
-  display: inline-flex;
-  gap: 5px;
-}
-
-.statusBtn {
-  min-height: 22px;
-  padding: 0 8px;
-  border: 1px solid rgba(23, 32, 27, 0.12);
-  border-radius: 999px;
-  background: #ffffff;
-  color: #748078;
-  font-size: 10px;
-  font-weight: 800;
-  cursor: pointer;
-}
-
-.statusBtn.active.done {
-  border-color: #10b981;
-  background: #10b981;
-  color: #ffffff;
-}
-
-.statusBtn.active.doing {
-  border-color: #d69e2e;
-  background: #d69e2e;
-  color: #ffffff;
-}
-
-.statusBtn.active.undone {
-  border-color: #dc6b5a;
-  background: #dc6b5a;
-  color: #ffffff;
-}
-
-@keyframes actionSpin {
-  from {
-    transform: rotate(0deg);
-  }
-  to {
-    transform: rotate(360deg);
-  }
-}
-
-.spinIcon {
-  animation: actionSpin 1s linear infinite;
-}
-
-.runningHint {
-  display: flex;
-  align-items: flex-start;
-  gap: 6px;
-  margin: -2px 0 0;
-  padding: 8px 10px;
-  border: 1px dashed rgba(39, 101, 72, 0.25);
-  border-radius: 8px;
-  background: #f1f8f4;
-  color: #3f6f55;
-  font-size: 11px;
-  font-weight: 750;
-  line-height: 1.5;
-}
-
-.runningHint svg {
-  flex: 0 0 auto;
-  margin-top: 2px;
-}
-
-@keyframes toastIn {
-  from {
-    transform: translateY(-8px);
-    opacity: 0;
-  }
-  to {
-    transform: translateY(0);
-    opacity: 1;
-  }
-}
-
-.actionToast {
-  position: fixed;
-  top: 18px;
-  right: 18px;
-  z-index: 40;
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  max-width: 380px;
-  padding: 10px 14px;
-  border-radius: 10px;
-  box-shadow: 0 10px 28px rgba(23, 32, 27, 0.18);
-  font-size: 12px;
-  font-weight: 800;
-  animation: toastIn 0.2s ease;
-}
-
-.actionToast.success {
-  border: 1px solid rgba(16, 185, 129, 0.4);
-  background: #eafaf3;
-  color: #0e6f4f;
-}
-
-.actionToast.error {
-  border: 1px solid rgba(220, 107, 90, 0.4);
-  background: #fdf0ee;
-  color: #a8483a;
-}
-
-.confirmOpenBtn {
-  min-height: 22px;
-  padding: 0 8px;
-  border: 1px solid rgba(39, 101, 72, 0.3);
-  border-radius: 999px;
-  background: #f1f8f4;
-  color: #2c5a44;
-  font-size: 10px;
-  font-weight: 800;
-  cursor: pointer;
-}
-
-.weeklyConfirmModal {
-  display: grid;
-  gap: 14px;
-  width: min(560px, 100%);
-  padding: 18px;
-}
-
-.confirmHeader {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 12px;
-}
-
-.confirmHeader h2 {
-  margin: 0;
-  color: #18271f;
-  font-size: 15px;
-  font-weight: 900;
-}
-
-.confirmRange {
-  margin-left: 8px;
-  color: #748078;
-  font-size: 11px;
-  font-weight: 800;
-}
-
-.confirmProgress {
-  color: #2c5a44;
-  font-size: 11px;
-  font-weight: 850;
-  white-space: nowrap;
-}
-
-.confirmItem {
-  display: grid;
-  gap: 8px;
-  padding: 12px;
-  border: 1px solid rgba(23, 32, 27, 0.08);
-  border-radius: 9px;
-  background: #fbfdfb;
-}
-
-.confirmSectionTag {
-  padding: 1px 5px;
-  border-radius: 5px;
-  background: #eef3ee;
-  color: #6a7b72;
-  font-size: 9px;
-  font-style: normal;
-  font-weight: 800;
-}
-
-.confirmGuess {
-  margin: 0;
-  color: #4b5a51;
-  font-size: 12px;
-  font-weight: 800;
-}
-
-.confirmGuess .guess {
-  font-style: normal;
-}
-
-.confirmGuess .guess.done {
-  color: #0e9f6e;
-}
-
-.confirmGuess .guess.doing {
-  color: #b7791f;
-}
-
-.confirmGuess .guess.undone {
-  color: #c05a4a;
-}
-
-.confirmEvidence {
-  display: grid;
-  gap: 4px;
-  margin: 0;
-  padding: 8px 10px;
-  border-left: 3px solid rgba(16, 185, 129, 0.5);
-  border-radius: 4px;
-  background: rgba(16, 185, 129, 0.06);
-  list-style: none;
-}
-
-.confirmEvidence li {
-  color: #4b5a51;
-  font-size: 11px;
-  font-weight: 700;
-  line-height: 1.4;
-}
-
-.confirmActions {
-  display: flex;
-  gap: 10px;
-  justify-content: center;
-}
-
-.statusBtn.big {
-  min-height: 32px;
-  padding: 0 18px;
-  font-size: 12px;
-}
-
-/* AI 建议项：虚线描边提示，点击即确认为实色 */
-.statusBtn.big.suggested {
-  border-style: dashed;
-  border-width: 2px;
-}
-
-.statusBtn.big.suggested.done {
-  border-color: #10b981;
-  color: #0e9f6e;
-}
-
-.statusBtn.big.suggested.doing {
-  border-color: #d69e2e;
-  color: #b7791f;
-}
-
-.statusBtn.big.suggested.undone {
-  border-color: #dc6b5a;
-  color: #c05a4a;
-}
-
-.confirmFooter {
-  display: flex;
-  gap: 10px;
-  justify-content: flex-end;
-}
-
-.confirmFooter button {
-  min-height: 26px;
-  padding: 0 12px;
-  border: 1px solid rgba(23, 32, 27, 0.12);
-  border-radius: 8px;
-  background: #ffffff;
-  color: #556158;
-  font-size: 11px;
-  font-weight: 800;
-  cursor: pointer;
-}
-
-.confirmDone {
-  margin: 0;
-  color: #31413a;
-  font-size: 13px;
-  font-weight: 750;
-}
-
-/* AI 预判态：虚线描边浅色底，与用户确认后的实色区分 */
-.statusBtn.active.guessed {
-  border-style: dashed;
-  background: transparent;
-}
-
-.statusBtn.active.guessed.done {
-  color: #0e9f6e;
-}
-
-.statusBtn.active.guessed.doing {
-  color: #b7791f;
-}
-
-.statusBtn.active.guessed.undone {
-  color: #c05a4a;
 }
 
 .modalBackdrop {

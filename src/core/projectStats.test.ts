@@ -146,7 +146,6 @@ function makeConfig(root: string): AgentConfig {
     scanRoot: root,
     reportDir: join(root, 'reports'),
     reportTime: '21:00',
-    weeklyReportTime: '09:00',
     timezone: 'Asia/Shanghai',
     llmProvider: 'openai',
     llmBaseUrl: 'https://api.openai.com/v1',

@@ -9,7 +9,7 @@ import { getConfig } from './core/config'
 import { discoverProjects } from './core/discoverProjects'
 import { monthRange, writeProjectStats } from './core/projectStats'
 import { extractAndSaveTags, healDegradedReports, runDailyReport } from './core/report'
-import { writeLaunchdPlist, writeWeeklyLaunchdPlist } from './core/schedule'
+import { writeLaunchdPlist } from './core/schedule'
 import { runWeeklyReport } from './core/weeklyReport'
 import { describeTokenUsage } from './core/tokenUsage'
 
@@ -94,7 +94,7 @@ program
 
 program
   .command('weekly')
-  .description('Generate a weekly summary from daily reports (default: last week)')
+  .description('Generate the rolling weekly summary (default: current week Mon→today)')
   .option('--date <date>', 'Any date inside the target week (yyyy-MM-dd)')
   .action(async (options: { date?: string }) => {
     const result = await runWeeklyReport(getConfig(), options.date)
@@ -107,17 +107,13 @@ program
 
 program
   .command('install-schedule')
-  .description('Write launchd plists for daily report and Monday weekly summary')
+  .description('Write the daily launchd plist (heal → report → weekly → discover at 21:00)')
   .action(async () => {
-    const config = getConfig()
-    const dailyPath = await writeLaunchdPlist(config)
-    const weeklyPath = await writeWeeklyLaunchdPlist(config)
-    console.log(`Launchd plists written to:\n- ${dailyPath}\n- ${weeklyPath}`)
+    const dailyPath = await writeLaunchdPlist(getConfig())
+    console.log(`Launchd plist written to ${dailyPath}`)
     console.log('Install with:')
     console.log(`cp "${dailyPath}" "$HOME/Library/LaunchAgents/com.local.daily-code-agent.plist"`)
     console.log('launchctl load "$HOME/Library/LaunchAgents/com.local.daily-code-agent.plist"')
-    console.log(`cp "${weeklyPath}" "$HOME/Library/LaunchAgents/com.local.daily-code-agent.weekly.plist"`)
-    console.log('launchctl load "$HOME/Library/LaunchAgents/com.local.daily-code-agent.weekly.plist"')
   })
 
 program

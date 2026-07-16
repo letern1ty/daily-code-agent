@@ -3,7 +3,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { describe, expect, test } from 'vitest'
 import type { AgentConfig } from './config'
-import { lastWeekRange, normalizeWeeklyLlmContent, runWeeklyReport, weekRangeContaining } from './weeklyReport'
+import { normalizeWeeklyLlmContent, runWeeklyReport, weekRangeContaining } from './weeklyReport'
 
 describe('weeklyReport', () => {
   test('weekRangeContaining returns Monday to Sunday of the containing week', () => {
@@ -12,13 +12,6 @@ describe('weeklyReport', () => {
     // 边界：周一与周日归属同一周
     expect(weekRangeContaining('2026-06-29')).toEqual({ from: '2026-06-29', to: '2026-07-05' })
     expect(weekRangeContaining('2026-07-05')).toEqual({ from: '2026-06-29', to: '2026-07-05' })
-  })
-
-  test('lastWeekRange covers the week before the one containing today', () => {
-    // 周一早上定时跑：today=2026-07-06（周一）→ 上周 6-29 ~ 7-05
-    expect(lastWeekRange('2026-07-06')).toEqual({ from: '2026-06-29', to: '2026-07-05' })
-    // 周六跑也指向刚结束的自然周之前一周
-    expect(lastWeekRange('2026-07-04')).toEqual({ from: '2026-06-22', to: '2026-06-28' })
   })
 
   test('normalizeWeeklyLlmContent strips accidental code fences', () => {
@@ -61,11 +54,6 @@ describe('weeklyReport', () => {
     // 投入分布分公司/个人两行
     expect(saved).toContain('公司（1 天）：未分组 1 天')
     expect(saved).toContain('个人（0 天）：无')
-    // 工作线快照随生成一起落盘（兜底格式无工作线小节，快照为空数组也要存在）
-    const sidecar = JSON.parse(
-      await readFile(join(root, '.data', 'weekly-status', '2026-06-29_2026-07-05.json'), 'utf8'),
-    ) as { items?: Array<{ title: string }> }
-    expect(Array.isArray(sidecar.items)).toBe(true)
   })
 })
 
@@ -74,7 +62,6 @@ function makeConfig(root: string): AgentConfig {
     scanRoot: root,
     reportDir: join(root, 'reports'),
     reportTime: '21:00',
-    weeklyReportTime: '09:00',
     timezone: 'Asia/Shanghai',
     llmProvider: 'openai',
     llmBaseUrl: 'https://api.openai.com/v1',

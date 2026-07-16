@@ -4,10 +4,10 @@ import OpenAI from 'openai'
 import { addDays, format, startOfWeek } from 'date-fns'
 import { LLM_RETRY_DELAYS_MS, retryWithBackoff, withTimeout } from './async'
 import type { AgentConfig } from './config'
+import { loadOkr } from './okr'
 import { collectProjectStats } from './projectStats'
 import type { ProjectStatsResult } from './projectStats'
-import type { WeeklyReportRecord, WeeklyStatusItem, WeeklyWorkStatus } from './types'
-import { getWeeklyStatusItems, parseWeeklyWorkItems, WEEKLY_WORK_STATUSES, writeWeeklyStatusItems } from './weeklyStatus'
+import type { OkrData, WeeklyReportRecord } from './types'
 
 export interface WeeklyRange {
   from: string
@@ -30,11 +30,6 @@ export function weekRangeContaining(date: string): WeeklyRange {
   return { from: format(monday, 'yyyy-MM-dd'), to: format(addDays(monday, 6), 'yyyy-MM-dd') }
 }
 
-/** 相对今天的上一个自然周；周一早上定时跑时恰好覆盖刚结束的工作周。 */
-export function lastWeekRange(today: string): WeeklyRange {
-  const thisMonday = startOfWeek(new Date(`${today}T12:00:00`), { weekStartsOn: 1 })
-  return weekRangeContaining(format(addDays(thisMonday, -7), 'yyyy-MM-dd'))
-}
 
 const WEEKLY_SYSTEM_PROMPT = [
   '你是研发周报助手，把一周的每日日报浓缩成一份简洁周报。输出纯 Markdown 文本（不要 JSON、不要代码块围栏），严格使用以下结构：',
@@ -51,19 +46,25 @@ const WEEKLY_SYSTEM_PROMPT = [
   '- 个人（<Y> 天）：<体系C> c 天 ｜ <体系D> d 天',
   '',
   '规则：本周重点 3-5 条，优先选跨多天推进或标了 🔴 的工作线；同一工作线不同天的条目必须合并成一条叙述脉络；其他进展一行一条、不与重点重复；投入分布严格分公司/个人两行，体系归属与合计天数直接使用输入的 systemStats（category 字段）与 categoryDays，不得自行推算；只依据输入事实，不得虚构；语言精练，总长控制在 400 字以内。',
+  '若输入含 okr 字段：在「投入分布」之后追加「## OKR 进展」小节，每条 KR 一行：`- **<KR编号>**：<本周与该 KR 直接相关的进展，一句话，引用具体工作线>`；与任何 KR 都无关的工作不要硬凑，某条 KR 本周无进展就写「本周无直接进展」；输入不含 okr 字段则不要输出该小节。',
 ].join('\n')
 
+/**
+ * 生成周报。默认覆盖"当前本周"（周一→今天的滚动累计），每日日报后刷新，周日 21:00 定格为完整版；
+ * 传 dateInWeek 则生成该日期所在的那一周（用于补历史周）。
+ */
 export async function runWeeklyReport(config: AgentConfig, dateInWeek?: string): Promise<WeeklyReportResult> {
   const today = format(new Date(), 'yyyy-MM-dd')
-  const range = dateInWeek ? weekRangeContaining(dateInWeek) : lastWeekRange(today)
+  const range = weekRangeContaining(dateInWeek ?? today)
   const stats = await collectProjectStats(config, range)
   const dailies = await readDailyReports(config, range)
+  const okr = await loadOkr(config)
 
   let markdown: string | undefined
   let degradedReason: string | undefined
   if (config.llmApiKey && dailies.length) {
     try {
-      markdown = await summarizeWeekly(config, range, stats, dailies)
+      markdown = await summarizeWeekly(config, range, stats, dailies, okr)
     } catch (error) {
       degradedReason = error instanceof Error ? error.message : String(error)
       console.warn('[daily-code-agent] weekly summarize fallback to rules:', degradedReason)
@@ -72,20 +73,6 @@ export async function runWeeklyReport(config: AgentConfig, dateInWeek?: string):
   // 空周（无日报可浓缩）走兜底属预期行为，不算降级；只有配置了 LLM 且有素材却失败才是降级
   const degraded = !markdown && Boolean(config.llmApiKey) && dailies.length > 0
   markdown ??= buildFallbackWeekly(range, stats, dailies)
-
-  // 工作线快照 + 证据式预判落盘：sidecar 是结构化真源，markdown 仅作展示产物
-  let statusItems = parseWeeklyWorkItems(markdown)
-  if (config.llmApiKey && dailies.length && statusItems.length) {
-    try {
-      statusItems = await suggestWeeklyStatuses(config, statusItems, dailies)
-    } catch (error) {
-      console.warn(
-        '[daily-code-agent] weekly status suggestion fallback to rules:',
-        error instanceof Error ? error.message : error,
-      )
-    }
-  }
-  await writeWeeklyStatusItems(config, range, statusItems)
 
   const weeklyDir = join(config.reportDir, 'weekly')
   await mkdir(weeklyDir, { recursive: true })
@@ -119,7 +106,7 @@ export async function listWeeklyReports(config: AgentConfig): Promise<WeeklyRepo
       continue
     }
     const range = { from: match[1], to: match[2] }
-    // 统计与状态是附属信息，任何一项失败都退化为空值，不能把整条周报（正文已读出）吞掉
+    // 统计是附属信息，失败退化为空值，不能把整条周报（正文已读出）吞掉
     let systemStats: WeeklyReportRecord['systemStats'] = []
     let categoryDays: WeeklyReportRecord['categoryDays'] = { work: 0, personal: 0 }
     try {
@@ -129,19 +116,12 @@ export async function listWeeklyReports(config: AgentConfig): Promise<WeeklyRepo
     } catch (error) {
       console.warn('[daily-code-agent] weekly stats failed:', error instanceof Error ? error.message : error)
     }
-    let statusItems: WeeklyReportRecord['statusItems'] = []
-    try {
-      statusItems = await getWeeklyStatusItems(config, range, markdown)
-    } catch (error) {
-      console.warn('[daily-code-agent] weekly status failed:', error instanceof Error ? error.message : error)
-    }
     records.push({
       ...range,
       markdown,
       degraded: markdown.includes('规则兜底'),
       systemStats,
       categoryDays,
-      statusItems,
     })
   }
   return records.sort((a, b) => b.from.localeCompare(a.from))
@@ -164,10 +144,12 @@ async function summarizeWeekly(
   range: WeeklyRange,
   stats: ProjectStatsResult,
   dailies: Array<{ date: string; markdown: string }>,
+  okr: OkrData | null = null,
 ): Promise<string> {
   const client = new OpenAI({ apiKey: config.llmApiKey, baseURL: config.llmBaseUrl })
   const payload = {
     range,
+    okr: okr ?? undefined,
     systemStats: stats.systemStats,
     categoryDays: stats.categoryDays,
     projectStats: stats.stats.map((stat) => ({
@@ -202,68 +184,6 @@ async function summarizeWeekly(
   return `${content}\n`
 }
 
-const STATUS_SYSTEM_PROMPT = [
-  '你是研发周报的完成状态评估助手。输入是一周的工作线清单和每日日报原文，请对每条工作线判断完成状态并给出证据。',
-  '输出纯 JSON：{"items":[{"id":"","status":"done|doing|undone","reason":"","evidence":["MM-DD 日报：原文摘录"]}]}。',
-  '判定规则：明确交付/上线/收口/评审通过且无未尽事项 → done；被 block/止步/明确顺延/留有待办 → undone；有推进但未见收口信号 → doing。宁可保守判 doing，不要把有尾巴的工作判成 done。',
-  'reason 是 20-60 字的分析，说明判断依据和建议用户核对的点。evidence 是 1-3 条带日期的日报原文摘录（每条不超过 40 字），必须来自输入日报，不得虚构。',
-  '对每个输入 id 都必须输出一条；证据不足时 status 用 doing 并在 reason 里说明。',
-].join('\n')
-
-/** 让 LLM 基于全周日报证据对每条工作线给出状态预判；失败时调用方保留关键词规则预判。 */
-async function suggestWeeklyStatuses(
-  config: AgentConfig,
-  items: Array<Omit<WeeklyStatusItem, 'status'>>,
-  dailies: Array<{ date: string; markdown: string }>,
-): Promise<Array<Omit<WeeklyStatusItem, 'status'>>> {
-  const client = new OpenAI({ apiKey: config.llmApiKey, baseURL: config.llmBaseUrl })
-  const payload = {
-    items: items.map(({ id, title, project, section }) => ({ id, title, project, section })),
-    dailyReports: dailies,
-  }
-  const response = await retryWithBackoff(
-    () =>
-      withTimeout(
-      client.chat.completions.create({
-        model: config.llmModel,
-        temperature: 0.1,
-        response_format: { type: 'json_object' },
-        messages: [
-          { role: 'system', content: STATUS_SYSTEM_PROMPT },
-          { role: 'user', content: JSON.stringify(payload) },
-        ],
-      }),
-        config.llmTimeoutMs,
-        `weekly status suggestion timeout after ${config.llmTimeoutMs}ms`,
-      ),
-    LLM_RETRY_DELAYS_MS,
-    '周报状态评估',
-    )
-  const content = response.choices[0]?.message.content
-  if (!content) {
-    // 抛出让调用方 warn 并保留关键词预判，而不是静默无增强
-    throw new Error('状态评估模型未返回内容')
-  }
-  const parsed = JSON.parse(content) as {
-    items?: Array<{ id?: string; status?: string; reason?: string; evidence?: unknown }>
-  }
-  const byId = new Map((parsed.items ?? []).flatMap((item) => (item.id ? [[item.id, item] as const] : [])))
-  return items.map((item) => {
-    const suggestion = byId.get(item.id)
-    if (!suggestion || !WEEKLY_WORK_STATUSES.includes(suggestion.status as WeeklyWorkStatus)) {
-      return item
-    }
-    const evidence = Array.isArray(suggestion.evidence)
-      ? suggestion.evidence.filter((entry): entry is string => typeof entry === 'string' && Boolean(entry)).slice(0, 3)
-      : undefined
-    return {
-      ...item,
-      aiGuess: suggestion.status as WeeklyWorkStatus,
-      aiReason: suggestion.reason?.trim() || item.aiReason,
-      evidence: evidence?.length ? evidence : undefined,
-    }
-  })
-}
 
 /** 剥掉模型偶发包裹的 ``` 代码围栏，避免高质量内容被误判为格式错误而降级丢弃。 */
 export function normalizeWeeklyLlmContent(raw: string): string {
