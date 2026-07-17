@@ -19,9 +19,6 @@ export interface WeeklyReportResult {
   to: string
   path: string
   markdown: string
-  /** LLM 浓缩未生效、使用规则兜底拼装时为 true。 */
-  degraded?: boolean
-  degradedReason?: string
 }
 
 /** 包含指定日期的自然周（周一 ~ 周日）。 */
@@ -60,25 +57,18 @@ export async function runWeeklyReport(config: AgentConfig, dateInWeek?: string):
   const dailies = await readDailyReports(config, range)
   const okr = await loadOkr(config)
 
-  let markdown: string | undefined
-  let degradedReason: string | undefined
-  if (config.llmApiKey && dailies.length) {
-    try {
-      markdown = await summarizeWeekly(config, range, stats, dailies, okr)
-    } catch (error) {
-      degradedReason = error instanceof Error ? error.message : String(error)
-      console.warn('[daily-code-agent] weekly summarize fallback to rules:', degradedReason)
-    }
-  }
-  // 空周（无日报可浓缩）走兜底属预期行为，不算降级；只有配置了 LLM 且有素材却失败才是降级
-  const degraded = !markdown && Boolean(config.llmApiKey) && dailies.length > 0
-  markdown ??= buildFallbackWeekly(range, stats, dailies)
+  // 配了 key 且有素材时 LLM 是硬依赖：失败直接抛错、不写盘，保留上一次的滚动周报，下次触发再刷。
+  // 规则拼装版只服务两种预期场景：未配 key、目标周没有任何日报。
+  const markdown =
+    config.llmApiKey && dailies.length
+      ? await summarizeWeekly(config, range, stats, dailies, okr)
+      : buildFallbackWeekly(range, stats, dailies)
 
   const weeklyDir = join(config.reportDir, 'weekly')
   await mkdir(weeklyDir, { recursive: true })
   const path = join(weeklyDir, `${range.from}_${range.to}.md`)
   await writeFile(path, markdown, 'utf8')
-  return { ...range, path, markdown, degraded: degraded || undefined, degradedReason }
+  return { ...range, path, markdown }
 }
 
 const WEEKLY_FILE_PATTERN = /^(\d{4}-\d{2}-\d{2})_(\d{4}-\d{2}-\d{2})\.md$/
@@ -215,7 +205,7 @@ function buildFallbackWeekly(
   return [
     `# 周报 ${range.from} ~ ${range.to}`,
     '',
-    '> ⚠️ 本次为规则兜底（LLM 浓缩未生效），以下为原始需求清单。',
+    '> ⚠️ 规则兜底（未配置 LLM 或本周暂无日报），以下为原始需求清单。',
     '',
     '## 各日需求',
     ...(highlights.length ? highlights : ['- 本周无日报数据']),

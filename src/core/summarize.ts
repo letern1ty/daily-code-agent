@@ -9,9 +9,6 @@ export interface SummaryResult {
   items: WorkItem[]
   reportTags: ReportTag[]
   tokenUsage: TokenUsage
-  /** LLM 汇总未真正生效、退回规则兜底时为 true（进度可能是原始采集文本）。 */
-  degraded?: boolean
-  degradedReason?: string
 }
 
 const IMPORTANCE_RULE =
@@ -93,8 +90,6 @@ export async function summarizeWorkItems(
     items: [...codeResult.items, ...qaResult.items],
     reportTags: mergeReportTagLists(codeResult.reportTags, qaResult.reportTags),
     tokenUsage: sumTokenUsage(codeResult.tokenUsage, qaResult.tokenUsage),
-    degraded: codeResult.degraded || qaResult.degraded,
-    degradedReason: [codeResult.degradedReason, qaResult.degradedReason].filter(Boolean).join('；') || undefined,
   }
 }
 
@@ -109,9 +104,10 @@ async function summarizePass(
   config: AgentConfig,
   projects: ProjectInfo[],
   options: SummaryPassOptions,
-): Promise<Required<Pick<SummaryResult, 'items' | 'reportTags' | 'tokenUsage' | 'degraded'>> & Pick<SummaryResult, 'degradedReason'>> {
+): Promise<SummaryResult> {
   const compacted = compactItems(items)
   const requestPayload = buildSummaryPayload(compacted, tags, projects)
+  // 没配 key 是预期内的规则模式；没有可汇总内容时也无需调用模型。
   if (!config.llmApiKey || compacted.length === 0) {
     const fallbackItems = fallbackSummarizeItems(compacted)
     const reportTags = inferReportTags(fallbackItems, tags)
@@ -119,94 +115,75 @@ async function summarizePass(
       items: fallbackItems,
       reportTags,
       tokenUsage: estimateTokenUsage(requestPayload, { items: fallbackItems, reportTags }, config.llmModel),
-      // 没配 key 是预期内的规则模式；没有可汇总内容时也不算降级。
-      degraded: Boolean(config.llmApiKey) && compacted.length > 0,
     }
   }
 
-  try {
-    const client = new OpenAI({
-      apiKey: config.llmApiKey,
-      baseURL: config.llmBaseUrl,
-    })
-    // 429 限流/偶发超时用退避重试兜住，避免一次失败就把当天日报降级成规则占位
-    const response = await retryWithBackoff(
-      () =>
-        withTimeout(
-          client.chat.completions.create({
-            model: config.llmModel,
-            temperature: 0.15,
-            // 强制合法 JSON，避免模型输出截断/未转义引号导致解析失败回退兜底。
-            response_format: { type: 'json_object' },
-            messages: [
-              { role: 'system', content: options.systemPrompt },
-              { role: 'user', content: JSON.stringify(requestPayload) },
-            ],
-          }),
-          config.llmTimeoutMs,
-          `summary model timeout after ${config.llmTimeoutMs}ms`,
-        ),
-      LLM_RETRY_DELAYS_MS,
-      '日报汇总',
-    )
-    const content = response.choices[0]?.message.content ?? '{"items":[],"reportTags":[]}'
-    const parsed = parseSummaryJson(content) as {
-      items?: Array<{
-        requirement?: string
-        progress?: string
-        produced?: string
-        project: string
-        text?: string
-        module?: string
-        importance?: string
-      }>
-      reportTags?: ReportTag[]
-    }
-    const summaryItems = fallbackSummarizeItems(
-      compactItems(
-        (parsed.items ?? [])
-          .filter((item) => item.project && (item.text || item.progress))
-          .map((item) => ({
-            project: item.project,
-            text: item.text ?? item.progress ?? '',
-            source: options.defaultSource,
-            confidence: 'medium' as const,
-            module: item.module ?? (options.defaultSource === 'qa' ? '问答记录' : undefined),
-            requirement: item.requirement,
-            progress: item.progress ?? item.text,
-            produced: normalizeProduced(item.produced),
-            importance: normalizeImportance(item.importance),
-          })),
+  // 配了 key 时 LLM 是硬依赖：重试耗尽仍失败就抛错，宁可当天日报缺席等 heal 补生成，
+  // 也绝不落一份"研发问答结论"式的占位报告伪装成功。
+  const client = new OpenAI({
+    apiKey: config.llmApiKey,
+    baseURL: config.llmBaseUrl,
+  })
+  const response = await retryWithBackoff(
+    () =>
+      withTimeout(
+        client.chat.completions.create({
+          model: config.llmModel,
+          temperature: 0.15,
+          // 强制合法 JSON，避免模型输出截断/未转义引号导致解析失败。
+          response_format: { type: 'json_object' },
+          messages: [
+            { role: 'system', content: options.systemPrompt },
+            { role: 'user', content: JSON.stringify(requestPayload) },
+          ],
+        }),
+        config.llmTimeoutMs,
+        `summary model timeout after ${config.llmTimeoutMs}ms`,
       ),
-    )
-    const modelProducedItems = summaryItems.length > 0
-    const baseItems = modelProducedItems ? summaryItems : fallbackSummarizeItems(compacted)
-    const finalItems = enrichProduced(baseItems, compacted)
-    const reportTags = normalizeReportTags(parsed.reportTags, tags, finalItems)
-    if (!modelProducedItems) {
-      console.warn('[daily-code-agent] summarize: 模型未返回有效 items，回退规则兜底')
-    }
-    return {
-      items: finalItems,
-      reportTags,
-      tokenUsage:
-        normalizeOpenAITokenUsage(response.usage, config.llmModel) ??
-        estimateTokenUsage(requestPayload, { items: finalItems, reportTags }, config.llmModel),
-      degraded: !modelProducedItems,
-      degradedReason: modelProducedItems ? undefined : '模型未返回有效汇总结果',
-    }
-  } catch (error) {
-    const reason = error instanceof Error ? error.message : String(error)
-    console.warn('[daily-code-agent] summarizeWorkItems fallback to rules:', reason)
-    const fallbackItems = fallbackSummarizeItems(compacted)
-    const reportTags = inferReportTags(fallbackItems, tags)
-    return {
-      items: fallbackItems,
-      reportTags,
-      tokenUsage: estimateTokenUsage(requestPayload, { items: fallbackItems, reportTags }, config.llmModel),
-      degraded: true,
-      degradedReason: `LLM 汇总失败：${reason}`,
-    }
+    LLM_RETRY_DELAYS_MS,
+    '日报汇总',
+  )
+  const content = response.choices[0]?.message.content ?? '{"items":[],"reportTags":[]}'
+  const parsed = parseSummaryJson(content) as {
+    items?: Array<{
+      requirement?: string
+      progress?: string
+      produced?: string
+      project: string
+      text?: string
+      module?: string
+      importance?: string
+    }>
+    reportTags?: ReportTag[]
+  }
+  const summaryItems = fallbackSummarizeItems(
+    compactItems(
+      (parsed.items ?? [])
+        .filter((item) => item.project && (item.text || item.progress))
+        .map((item) => ({
+          project: item.project,
+          text: item.text ?? item.progress ?? '',
+          source: options.defaultSource,
+          confidence: 'medium' as const,
+          module: item.module ?? (options.defaultSource === 'qa' ? '问答记录' : undefined),
+          requirement: item.requirement,
+          progress: item.progress ?? item.text,
+          produced: normalizeProduced(item.produced),
+          importance: normalizeImportance(item.importance),
+        })),
+    ),
+  )
+  if (!summaryItems.length) {
+    throw new Error('模型未返回有效汇总结果')
+  }
+  const finalItems = enrichProduced(summaryItems, compacted)
+  const reportTags = normalizeReportTags(parsed.reportTags, tags, finalItems)
+  return {
+    items: finalItems,
+    reportTags,
+    tokenUsage:
+      normalizeOpenAITokenUsage(response.usage, config.llmModel) ??
+      estimateTokenUsage(requestPayload, { items: finalItems, reportTags }, config.llmModel),
   }
 }
 

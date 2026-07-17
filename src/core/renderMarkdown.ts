@@ -24,11 +24,7 @@ export function renderDailyMarkdown(report: DailyReport): string {
     return `## ${heading}\n\n${body}`
   })
 
-  const heading = report.degraded
-    ? `# ${report.date}\n\n> ⚠️ 本次为规则兜底（LLM 汇总未生效${report.degradedReason ? `：${report.degradedReason}` : ''}），进度可能为原始采集文本。`
-    : `# ${report.date}`
-
-  return [heading, ...sections].join('\n\n') + '\n'
+  return [`# ${report.date}`, ...sections].join('\n\n') + '\n'
 }
 
 // 一个需求可能横跨多个项目（比如 fallbackSummarizeItems 把同需求的改动合并成 "iceberg、odyssey-reborn"），

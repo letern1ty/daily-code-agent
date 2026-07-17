@@ -19,7 +19,7 @@ export async function writeLaunchdPlist(config: AgentConfig): Promise<string> {
   <array>
     <string>/bin/zsh</string>
     <string>-lc</string>
-    <string>export PATH=/Users/litianyu/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin; cd ${escapeXml(projectRoot)} &amp;&amp; npm run agent -- heal; if [ "$(date +%H)" -ge ${Math.max(hour - 1, 0)} ]; then npm run agent -- report; npm run agent -- weekly; npm run agent -- discover; fi</string>
+    <string>export PATH=/Users/litianyu/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin; cd ${escapeXml(projectRoot)} &amp;&amp; npm run agent -- heal; if [ "$(date +%H)" -ge ${Math.max(hour - 1, 0)} ]; then { npm run agent -- report &amp;&amp; npm run agent -- weekly; } || osascript -e 'display notification "LLM 汇总失败，本次未写入报告，午间/晚间会自动重试" with title "daily-code-agent"'; npm run agent -- discover; fi</string>
   </array>
   <!-- 触发两次：午间只跑 heal（夜间 LLM 故障最晚次日中午自愈），晚间跑完整链 -->
   <key>StartCalendarInterval</key>

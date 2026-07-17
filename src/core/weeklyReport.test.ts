@@ -44,8 +44,8 @@ describe('weeklyReport', () => {
 
     const result = await runWeeklyReport(makeConfig(root), '2026-07-01')
 
-    // 未配置 LLM key 时走规则兜底属预期行为，不算降级
-    expect(result).toMatchObject({ from: '2026-06-29', to: '2026-07-05', degraded: undefined })
+    // 未配置 LLM key 时走规则拼装属预期行为
+    expect(result).toMatchObject({ from: '2026-06-29', to: '2026-07-05' })
     expect(result.path).toBe(join(reportDir, 'weekly', '2026-06-29_2026-07-05.md'))
     const saved = await readFile(result.path, 'utf8')
     expect(saved).toContain('# 周报 2026-06-29 ~ 2026-07-05')

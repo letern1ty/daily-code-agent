@@ -62,16 +62,16 @@ program
 
 program
   .command('heal')
-  .description('Regenerate recent rule-fallback (degraded) daily reports')
+  .description('Regenerate missing or legacy-degraded daily reports from recent weekdays')
   .option('--days <n>', 'How many past days to scan', '7')
   .action(async (options: { days?: string }) => {
     const results = await healDegradedReports(getConfig(), Number(options.days) || 7)
     if (!results.length) {
-      console.log('No degraded reports found.')
+      console.log('Nothing to heal.')
       return
     }
     for (const result of results) {
-      console.log(`${result.date}: ${result.healed ? 'healed' : 'still degraded'}`)
+      console.log(`${result.date} (${result.reason}): ${result.healed ? 'healed' : 'failed'}`)
     }
   })
 
@@ -99,9 +99,6 @@ program
   .action(async (options: { date?: string }) => {
     const result = await runWeeklyReport(getConfig(), options.date)
     console.log(result.markdown)
-    if (result.degraded) {
-      console.log(`Degraded: ${result.degradedReason ?? 'LLM 浓缩未生效'}`)
-    }
     console.log(`Weekly report written to ${result.path}`)
   })
 

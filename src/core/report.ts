@@ -73,7 +73,8 @@ export async function runDailyReport(config: AgentConfig, date = format(new Date
       const item = toQaWorkItem(record, allProjects, scanRoots)
       return item ? [item] : []
     })
-  const { items, reportTags, tokenUsage: summaryTokenUsage, degraded, degradedReason } = await summarizeWorkItems(
+  // 配了 LLM key 时汇总失败会直接抛错：不写盘、进程非 0 退出，由午间/晚间 heal 自动补生成。
+  const { items, reportTags, tokenUsage: summaryTokenUsage } = await summarizeWorkItems(
     [...rawItems, ...qaItems],
     tags,
     config,
@@ -107,23 +108,7 @@ export async function runDailyReport(config: AgentConfig, date = format(new Date
     ...Object.fromEntries(allProjects.map((project) => [project.name, project.category])),
     [KB_PROJECT_NAME]: 'personal',
   }
-  // 降级保护：本次是规则兜底、而磁盘上已有一份非降级的同日报告时，保留旧报告不覆盖
-  // （典型场景：夜间网络故障导致 LLM 全部超时，不能拿占位标题盖掉白天生成的好数据）
-  if (shouldPreserveExisting(existingMarkdown, degraded)) {
-    console.warn('[daily-code-agent] 本次汇总降级，保留已有非降级日报不覆盖:', reportPath)
-    await writeFile(
-      join(config.dataDir, 'runs', `${date}.json`),
-      JSON.stringify(
-        { date, projects: profiledProjects, projectCategories, tags, reportTags, tokenUsage, summaryTokenUsage, rawItems, items, degradedSkipped: true },
-        null,
-        2,
-      ),
-      'utf8',
-    )
-    return { date, projects: profiledProjects, tags, reportTags, tokenUsage, summaryTokenUsage, items, markdown: existingMarkdown, reportPath }
-  }
-
-  const markdown = renderDailyMarkdown({ date, tags: reportTags, items, degraded, degradedReason, projectCategories })
+  const markdown = renderDailyMarkdown({ date, tags: reportTags, items, projectCategories })
   await writeFile(reportPath, markdown, 'utf8')
   await writeFile(
     join(config.dataDir, 'runs', `${date}.json`),
@@ -162,31 +147,38 @@ function hasReportItems(markdown: string): boolean {
   return /^[-*]\s+\S+/m.test(markdown)
 }
 
-/** 本次降级且已有非降级、非空的同日报告 → 保留旧报告。 */
-export function shouldPreserveExisting(existingMarkdown: string, degraded: boolean | undefined): boolean {
-  return Boolean(degraded) && hasReportItems(existingMarkdown) && !existingMarkdown.includes('规则兜底')
-}
-
-/** 重生成最近 N 天里被规则兜底的日报（夜间网络/限流故障后的自愈入口，每日定时任务先跑）。 */
+/**
+ * 自愈入口（午间/晚间定时任务先跑）：补生成最近 N 天里缺失的工作日日报（LLM 失败当天不写盘的产物），
+ * 以及历史遗留的规则兜底报告。单日失败不阻塞其余日期。
+ */
 export async function healDegradedReports(
   config: AgentConfig,
   days = 7,
-): Promise<Array<{ date: string; healed: boolean }>> {
+): Promise<Array<{ date: string; healed: boolean; reason: 'missing' | 'degraded' }>> {
   const today = getTodayInTimezone(config.timezone)
-  const results: Array<{ date: string; healed: boolean }> = []
+  const results: Array<{ date: string; healed: boolean; reason: 'missing' | 'degraded' }> = []
   for (let offset = 1; offset <= days; offset += 1) {
     const date = format(subDays(new Date(`${today}T12:00:00`), offset), 'yyyy-MM-dd')
-    let markdown: string
+    if (isWeekend(date, config.timezone)) {
+      continue
+    }
+    let reason: 'missing' | 'degraded'
     try {
-      markdown = await readFile(join(config.reportDir, `${date}.md`), 'utf8')
+      const markdown = await readFile(join(config.reportDir, `${date}.md`), 'utf8')
+      if (!markdown.includes('规则兜底')) {
+        continue
+      }
+      reason = 'degraded'
     } catch {
-      continue
+      reason = 'missing'
     }
-    if (!markdown.includes('规则兜底')) {
-      continue
+    try {
+      const result = await runDailyReport(config, date)
+      results.push({ date, healed: !result.markdown.includes('规则兜底'), reason })
+    } catch (error) {
+      console.warn(`[daily-code-agent] heal ${date} failed:`, error instanceof Error ? error.message : error)
+      results.push({ date, healed: false, reason })
     }
-    const result = await runDailyReport(config, date)
-    results.push({ date, healed: !result.markdown.includes('规则兜底') })
   }
   return results
 }

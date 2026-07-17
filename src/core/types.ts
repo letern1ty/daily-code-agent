@@ -92,9 +92,6 @@ export interface DailyReport {
   tags?: ReportTag[]
   items: WorkItem[]
   tokenUsage?: DailyTokenUsage
-  /** LLM 汇总未生效、退回规则兜底时为 true，渲染时在报告顶部提示。 */
-  degraded?: boolean
-  degradedReason?: string
   /** 项目名 -> 分类；渲染时公司项目在前，个人项目标题加「（个人）」后缀。缺省全按公司处理。 */
   projectCategories?: Record<string, ProjectCategory>
 }
