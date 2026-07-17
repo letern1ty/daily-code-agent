@@ -2,7 +2,7 @@
 
 # 📋 Daily Code Agent
 
-**本地优先的研发日报/周报工作台** —— 自动采集你一天写过的代码和 AI 会话，按真实项目归属，用 LLM 写成人能读的日报；每周一早上自动浓缩成周报，并帮你逐条确认完成情况。
+**本地优先的研发日报/周报工作台** —— 自动采集你一天写过的代码和 AI 会话，按真实项目归属，用 LLM 写成人能读的日报；本周周报每天滚动刷新，并自动对齐季度 OKR。
 
 ![TypeScript](https://img.shields.io/badge/TypeScript-6.0-3178C6?logo=typescript&logoColor=white)
 ![React](https://img.shields.io/badge/React-19-61DAFB?logo=react&logoColor=black)
@@ -26,8 +26,8 @@
 - **🎯 真实项目归属**：按「这次会话实际修改了哪个项目的文件」多数投票归属，而不是看会话开在哪个目录——长会话纯讨论轮次继承会话级修改路径，知识库/Obsidian 改动归入虚拟项目
 - **🗂 业务体系分组**：项目 → 体系（BBS社区 / Colorbox / 游戏与竞彩…）两级视图，公司与个人项目分开统计，可配置体系在卡片上合并展示
 - **📝 LLM 日报**：LLM 按「对象+动作」规范生成需求标题与进度（限流退避重试，降级兜底在卡片上有明确标记）
-- **📅 自动周报**：每周一 09:00 launchd 生成上周周报（本周重点合并跨天工作线 / 其他进展 / 投入分布分公司与个人）
-- **✅ 完成情况确认**：周报生成时 LLM 基于全周日报证据预判每条工作线状态（附分析理由与日报原文引用），弹窗逐条确认，统计只信人工确认过的
+- **📅 滚动周报**：每天随日报刷新「本周一→今天」的累计周报（本周重点合并跨天工作线 / 其他进展 / 投入分布分公司与个人），周日定格，历史归档
+- **🎯 OKR 对齐**：配置季度 OKR 后（`.data/okr.json`），周报自动追加「OKR 进展」小节，每条 KR 对齐本周相关工作线，无进展如实标注
 - **📊 投入统计**：项目×天数、体系小计、公司/个人合计，月度自动刷新，`stats` 命令任意区间可查
 - **🖥 Web 工作台**：日报卡片（项目分组）、周报三栏（列表/正文/投入分布图）、知识库巡检 Dashboard
 
@@ -49,7 +49,7 @@ npm run dev        # 前端 5173 / API 3921
 
 ```bash
 npm run agent -- install-schedule   # 生成 plist 并按提示 cp + launchctl load
-# 每天 21:00 自动生成日报，每周一 09:00 自动生成上周周报
+# 每日双触发：12:30 自愈补缺，21:00 生成日报 + 刷新本周周报（失败弹系统通知）
 ```
 
 ## 🧠 工作原理
@@ -64,26 +64,24 @@ flowchart LR
     G & S & Q --> A[归属引擎<br/>实修文件投票 → 会话级聚合 → cwd 兜底]
     A --> L[LLM 汇总<br/>标题规范 + 退避重试]
     L --> D[日报 reports/*.md<br/>+ 运行数据 .data/runs/*.json]
-    D --> W[周报 LLM 浓缩<br/>每周一 09:00]
-    W --> C[完成状态证据式预判<br/>sidecar 结构化真源]
+    D --> W[滚动周报 LLM 浓缩<br/>每日刷新 + OKR 对齐]
     D --> T[投入统计<br/>项目×体系×公司/个人]
-    T & W & C --> UI[Web 工作台]
+    T & W --> UI[Web 工作台]
 ```
 
 - **归属优先级**：已发现项目路径前缀 → 扫描根一级子目录 → `~/.hupu-kb` / Obsidian（按「项目名-」文件名前缀）→ 工具名兜底；隐藏目录、散落文件、Codex 临时工作区不作项目
 - **项目元数据真源**：`~/.hupu-kb/project-aliases.json`（体系归属 `system`、卡片合并 `mergedInDaily`）
-- **周报状态真源**：`.data/weekly-status/*.json` sidecar（工作线快照 + AI 预判 + 用户确认），Markdown 仅作展示产物
 
 ## ⌨️ 命令参考
 
 | 命令 | 说明 |
 |------|------|
 | `npm run agent -- report [--date yyyy-MM-dd]` | 生成/重生成某日日报（默认今天，周末跳过） |
-| `npm run agent -- weekly [--date yyyy-MM-dd]` | 生成周报（默认上一自然周，--date 指定目标周内任一天） |
+| `npm run agent -- weekly [--date yyyy-MM-dd]` | 刷新滚动周报（默认本周一→今天，--date 补历史周） |
 | `npm run agent -- stats --month yyyy-MM` | 项目投入统计（或 `--from/--to` 任意区间） |
 | `npm run agent -- projects` | 列出扫描到的项目 |
 | `npm run agent -- kb:audit` | 只读生成知识库健康报告 |
-| `npm run agent -- install-schedule` | 生成日报（每日 21:00）与周报（周一 09:00）launchd 配置 |
+| `npm run agent -- install-schedule` | 生成每日双触发 launchd 配置（12:30 自愈 / 21:00 完整链） |
 | `npm run dev` / `npm test` / `npm run lint` / `npm run build` | 开发 / 112+ 单测 / ESLint / 构建 |
 
 ## ⚙️ 配置（`.env`，模板见 `.env.example`）
@@ -93,7 +91,7 @@ flowchart LR
 | `SCAN_ROOT` | `~/code,~/personal` | 逗号分隔的扫描根；含 `personal` 的根下项目计为个人项目 |
 | `LLM_API_KEY` / `LLM_BASE_URL` / `LLM_MODEL` | — / DeepSeek / `deepseek-chat` | OpenAI 兼容接口；推理模型需配合更长超时 |
 | `LLM_TIMEOUT_MS` | `120000` | 单次汇总超时；非推理模型 2 分钟足够，推理模型建议 10 分钟 |
-| `REPORT_TIME` / `WEEKLY_REPORT_TIME` | `21:00` / `09:00` | 日报（每日）与周报（周一）的定时时间 |
+| `REPORT_TIME` | `21:00` | 每日完整链（日报+周报）的触发时间 |
 | `AUTHOR_EMAILS` | — | 过滤 git 提交作者（逗号分隔） |
 | `EXCLUDED_PROJECTS` | `daily-code-agent` | 不采集 git 改动的项目（仍参与归属与分类） |
 | `QA_RECORDS_RETENTION_DAYS` | `90` | 会话记录缓存保留天数，日报成功后自动清理 |
@@ -111,14 +109,14 @@ src/
 
 # 以下均为本地数据，不入库：
 reports/         # 日报、周报（weekly/）、统计（stats/）
-.data/           # 运行数据、会话记录缓存、周报状态 sidecar、launchd 日志
+.data/           # 运行数据、会话记录缓存、OKR 配置、launchd 日志
 profiles/ tags/  # 项目画像、标签快照
 ```
 
 ## ❓ FAQ
 
-**日报卡片上出现「兜底」标记？**
-LLM 汇总失败（限流/超时）后落了规则占位版。已内置 30s/90s 退避重试，极少发生；出现时点开该日重新生成即可。
+**某天的日报没出现？**
+LLM 汇总失败时不会写占位报告（失败即显式失败并弹系统通知），当天卡片暂缺，午间 12:30 / 晚间 21:00 的 heal 会自动补生成；也可手动 `npm run agent -- heal`。
 
 **某条工作被归错项目？**
 归属只认「实际修改的文件」。检查该目录是否在 `SCAN_ROOT` 下、或补充 `project-aliases.json`；纯讨论会话建议在对应项目目录里开。
