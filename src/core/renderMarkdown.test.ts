@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'vitest'
-import { renderDailyMarkdown } from './renderMarkdown'
+import { hasDegradedBanner, renderDailyMarkdown } from './renderMarkdown'
 
 describe('renderDailyMarkdown', () => {
   test('renders daily report grouped by project, then requirement', () => {
@@ -201,5 +201,17 @@ describe('renderDailyMarkdown', () => {
     expect(markdown).toContain('## bbs-pc-web')
     // 公司项目排在个人项目之前，即使个人项目有重点条目
     expect(markdown.indexOf('## bbs-pc-web')).toBeLessThan(markdown.indexOf('## daily-code-agent（个人）'))
+  })
+})
+
+describe('hasDegradedBanner', () => {
+  test('matches the legacy degraded banner quote line', () => {
+    expect(hasDegradedBanner('# 2026-07-10\n\n> ⚠️ 本次为规则兜底（LLM 汇总未生效），进度可能为原始采集文本。\n\n## demo')).toBe(true)
+    expect(hasDegradedBanner('# 周报 x\n\n> ⚠️ 规则兜底（未配置 LLM 或本周暂无日报），以下为原始需求清单。')).toBe(true)
+  })
+
+  test('does not false-positive on legitimate body text mentioning 规则兜底', () => {
+    const report = '# 2026-06-30\n\n## daily-code-agent（个人）\n\n### 日报汇总超时兜底定位\n- 进度：定位到推理模型超时退回规则兜底导致进度为原始拼接文本\n'
+    expect(hasDegradedBanner(report)).toBe(false)
   })
 })

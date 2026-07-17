@@ -5,6 +5,15 @@ const CODE_SOURCES = new Set<WorkItem['source']>(['commit', 'uncommitted_diff', 
 /** 个人项目在日报标题里的后缀标记，前端 parseDailyReport 依赖它识别分类。 */
 export const PERSONAL_HEADING_SUFFIX = '（个人）'
 
+/**
+ * 识别历史遗留的规则兜底横幅。必须锚定「> ⚠️ … 规则兜底」的引用行格式：
+ * 正文里合法提到"规则兜底"四个字（如某条需求就在修这个 bug）不能算——
+ * 否则 heal 会每天重跑这份报告、卡片会误挂「兜底」标记。
+ */
+export function hasDegradedBanner(markdown: string): boolean {
+  return /^>\s*⚠️.*规则兜底/m.test(markdown)
+}
+
 // 顶层按项目分组（对应前端 App.tsx 里 parseDailyReport 一直期望的 `## project` -> `### 模块` 结构）；
 // 今日重点用标题前缀标出来，而不是另起一层，这样同一个项目当天的事不会被拆到两个不相关的区块里。
 // 公司项目排在个人项目前面，个人项目标题带「（个人）」后缀，两类内部仍保持重点优先的顺序。

@@ -10,7 +10,7 @@ import { createProjectProfiles } from './profiles'
 import { refreshMonthlyProjectStats } from './projectStats'
 import { getQaRecords, pruneQaRecords, refreshQaRecords } from './qaRecords'
 import { listDailyReports } from './reportHistory'
-import { renderDailyMarkdown } from './renderMarkdown'
+import { hasDegradedBanner, renderDailyMarkdown } from './renderMarkdown'
 import { collectSnapshotWork } from './snapshotCollect'
 import { isWeekend } from './schedule'
 import { summarizeWorkItems } from './summarize'
@@ -165,7 +165,7 @@ export async function healDegradedReports(
     let reason: 'missing' | 'degraded'
     try {
       const markdown = await readFile(join(config.reportDir, `${date}.md`), 'utf8')
-      if (!markdown.includes('规则兜底')) {
+      if (!hasDegradedBanner(markdown)) {
         continue
       }
       reason = 'degraded'
@@ -174,7 +174,7 @@ export async function healDegradedReports(
     }
     try {
       const result = await runDailyReport(config, date)
-      results.push({ date, healed: !result.markdown.includes('规则兜底'), reason })
+      results.push({ date, healed: !hasDegradedBanner(result.markdown), reason })
     } catch (error) {
       console.warn(`[daily-code-agent] heal ${date} failed:`, error instanceof Error ? error.message : error)
       results.push({ date, healed: false, reason })

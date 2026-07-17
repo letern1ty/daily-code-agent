@@ -7,6 +7,7 @@ import type { AgentConfig } from './config'
 import { loadOkr } from './okr'
 import { collectProjectStats } from './projectStats'
 import type { ProjectStatsResult } from './projectStats'
+import { hasDegradedBanner } from './renderMarkdown'
 import type { OkrData, WeeklyReportRecord } from './types'
 
 export interface WeeklyRange {
@@ -109,7 +110,7 @@ export async function listWeeklyReports(config: AgentConfig): Promise<WeeklyRepo
     records.push({
       ...range,
       markdown,
-      degraded: markdown.includes('规则兜底'),
+      degraded: hasDegradedBanner(markdown),
       systemStats,
       categoryDays,
     })
