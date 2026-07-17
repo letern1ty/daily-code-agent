@@ -1,7 +1,7 @@
 import express from 'express'
 import { getConfig } from '../core/config'
 import { discoverProjects } from '../core/discoverProjects'
-import { loadOkr } from '../core/okr'
+import { buildOkrBoard, loadOkr, setMilestoneDone } from '../core/okr'
 import { loadMergedSystems, loadProjectSystems } from '../core/projectSystems'
 import { createProjectProfiles } from '../core/profiles'
 import { getTodayInTimezone } from '../core/codingTokenUsage'
@@ -69,7 +69,17 @@ app.get('/api/weekly', async (_request, response) => {
 })
 
 app.get('/api/okr', async (_request, response) => {
-  response.json({ okr: await loadOkr(getConfig()) })
+  response.json({ okr: await loadOkr(getConfig()), board: await buildOkrBoard(getConfig()) })
+})
+
+app.post('/api/okr/milestone', async (request, response) => {
+  const { krId, milestoneId, done } = request.body as { krId?: string; milestoneId?: string; done?: boolean }
+  if (!krId || !milestoneId || typeof done !== 'boolean') {
+    response.status(400).json({ error: 'krId/milestoneId/done 参数不合法' })
+    return
+  }
+  await setMilestoneDone(getConfig(), krId, milestoneId, done)
+  response.json({ board: await buildOkrBoard(getConfig()) })
 })
 
 app.get('/api/reports', async (_request, response) => {

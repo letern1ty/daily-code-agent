@@ -135,11 +135,19 @@ export interface WeeklySystemStat {
 }
 
 /** 季度 OKR（.data/okr.json，本地数据不入库）。 */
+export interface OkrMilestone {
+  id: string
+  title: string
+  done: boolean
+}
+
 export interface OkrKeyResult {
   id: string
   title: string
   /** 本季度新做的方向（区别于延续性 KR）。 */
   isNew?: boolean
+  /** 里程碑：进度 = 已完成 / 总数；由用户在页面勾选。 */
+  milestones?: OkrMilestone[]
 }
 
 export interface OkrObjective {
@@ -153,6 +161,31 @@ export interface OkrObjective {
 export interface OkrData {
   quarter: string
   objectives: OkrObjective[]
+}
+
+/** 某周周报里对齐到某 KR 的进展摘要（从 reports/weekly 的「OKR 进展」小节抽取）。 */
+export interface KrProgressNote {
+  week: string
+  note: string
+}
+
+/** GET /api/okr 的响应体：OKR + 里程碑进度 + 周报工作线佐证。 */
+export interface OkrKrView extends OkrKeyResult {
+  milestones: OkrMilestone[]
+  /** 里程碑完成百分比（0-100，无里程碑时为 null）。 */
+  progress: number | null
+  /** 近期周报里对齐到该 KR 的进展摘要（按周倒序）。 */
+  notes: KrProgressNote[]
+}
+
+export interface OkrBoard {
+  quarter: string
+  objectives: Array<{
+    id: string
+    title: string
+    type?: string
+    keyResults: OkrKrView[]
+  }>
 }
 
 /** reports/weekly/<from>_<to>.md 的列表项，GET /api/weekly 返回（按周起始日期倒序）。 */

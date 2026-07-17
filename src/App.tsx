@@ -54,11 +54,12 @@ import type {
   ReportStatus,
   StatusResponse,
   OkrData,
+  OkrBoard,
   WeeklyReportRecord,
 } from './core/types'
 import './App.css'
 
-type ActiveTab = 'reports' | 'weekly' | 'agent' | 'discoveries' | 'knowledge' | 'settings'
+type ActiveTab = 'reports' | 'weekly' | 'okr' | 'agent' | 'discoveries' | 'knowledge' | 'settings'
 
 type DiscoveryCapability = 'all' | 'tools' | 'workflow' | 'memory' | 'evals' | 'guardrails' | 'coding' | 'product'
 
@@ -178,6 +179,7 @@ function App() {
   const [editingRun, setEditingRun] = useState<ReportRunMetadata | null>(null)
   const [activeTab, setActiveTab] = useState<ActiveTab>('reports')
   const [okr, setOkr] = useState<OkrData | null>(null)
+  const [okrBoard, setOkrBoard] = useState<OkrBoard | null>(null)
   const [weeklyReports, setWeeklyReports] = useState<WeeklyReportRecord[]>([])
   const [selectedWeeklyFrom, setSelectedWeeklyFrom] = useState<string | null>(null)
   const [calendarYear, setCalendarYear] = useState(() => new Date().getFullYear())
@@ -652,6 +654,41 @@ function App() {
   }, [toast])
 
   useEffect(() => {
+    if (activeTab !== 'okr') {
+      return
+    }
+    let active = true
+    void fetch('/api/okr')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { board: OkrBoard | null } | null) => {
+        if (active && data) {
+          setOkrBoard(data.board)
+        }
+      })
+      .catch(() => undefined)
+    return () => {
+      active = false
+    }
+  }, [activeTab])
+
+  async function toggleMilestone(krId: string, milestoneId: string, done: boolean) {
+    try {
+      const response = await fetch('/api/okr/milestone', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ krId, milestoneId, done }),
+      })
+      if (!response.ok) {
+        throw new Error(`status ${response.status}`)
+      }
+      const data = (await response.json()) as { board: OkrBoard | null }
+      setOkrBoard(data.board)
+    } catch {
+      setToast({ kind: 'error', text: '里程碑保存失败，请重试' })
+    }
+  }
+
+  useEffect(() => {
     if (!editing) {
       return
     }
@@ -713,6 +750,13 @@ function App() {
             onClick={() => setActiveTab('weekly')}
           >
             周报
+          </button>
+          <button
+            className={activeTab === 'okr' ? 'active' : ''}
+            type="button"
+            onClick={() => setActiveTab('okr')}
+          >
+            OKR
           </button>
           <button
             className={activeTab === 'agent' ? 'active' : ''}
@@ -1156,6 +1200,80 @@ function App() {
               </>
             )
           })()}
+        </section>
+      ) : null}
+
+      {activeTab === 'okr' ? (
+        <section className="okrPage">
+          {okrBoard ? (
+            okrBoard.objectives.map((objective) => (
+              <article className="panel okrBoardCard" key={objective.id}>
+                <header className="okrBoardHeader">
+                  <span className="okrQuarter">{okrBoard.quarter}</span>
+                  <h2>
+                    <strong>{objective.id}</strong>
+                    {objective.type ? <i className="okrTypeTag">{objective.type}</i> : null}
+                    {objective.title}
+                  </h2>
+                </header>
+                <div className="okrKrGrid">
+                  {objective.keyResults.map((kr) => (
+                    <section className="okrKrCard" key={kr.id}>
+                      <div className="okrKrHead">
+                        <div className="okrKrTitle">
+                          <strong>{kr.id}</strong>
+                          {kr.isNew ? <i className="okrNewTag">新</i> : null}
+                          <span>{kr.title}</span>
+                        </div>
+                        {kr.progress !== null ? <span className="okrKrPct">{kr.progress}%</span> : null}
+                      </div>
+                      {kr.progress !== null ? (
+                        <div className="okrProgressTrack">
+                          <div
+                            className={`okrProgressBar ${kr.progress >= 100 ? 'full' : ''}`}
+                            style={{ width: `${kr.progress}%` }}
+                          />
+                        </div>
+                      ) : null}
+                      {kr.milestones.length ? (
+                        <ul className="okrMilestones">
+                          {kr.milestones.map((milestone) => (
+                            <li key={milestone.id} className={milestone.done ? 'done' : ''}>
+                              <label>
+                                <input
+                                  type="checkbox"
+                                  checked={milestone.done}
+                                  onChange={(event) => void toggleMilestone(kr.id, milestone.id, event.target.checked)}
+                                />
+                                <span>{milestone.title}</span>
+                              </label>
+                            </li>
+                          ))}
+                        </ul>
+                      ) : null}
+                      {kr.notes.length ? (
+                        <div className="okrNotes">
+                          <p className="okrNotesLabel">近期推进（来自周报）</p>
+                          {kr.notes.map((note, index) => (
+                            <div className="okrNoteRow" key={`${note.week}-${index}`}>
+                              <span className="okrNoteWeek">{note.week}</span>
+                              <span className="okrNoteText">{note.note}</span>
+                            </div>
+                          ))}
+                        </div>
+                      ) : (
+                        <p className="okrNotesEmpty">周报里还没有对齐到该 KR 的进展。</p>
+                      )}
+                    </section>
+                  ))}
+                </div>
+              </article>
+            ))
+          ) : (
+            <div className="panel okrEmpty">
+              <p>未配置季度 OKR。在 <code>.data/okr.json</code> 填入 objectives 即可显示；里程碑用于计算进度，周报的「OKR 进展」小节会自动作为佐证挂到对应 KR 下。</p>
+            </div>
+          )}
         </section>
       ) : null}
 
