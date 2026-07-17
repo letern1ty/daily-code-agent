@@ -1,5 +1,6 @@
 import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { format } from 'date-fns'
 import type { AgentConfig } from './config'
 import type { KrProgressNote, OkrBoard, OkrData, OkrKrView } from './types'
 
@@ -27,8 +28,16 @@ export async function buildOkrBoard(config: AgentConfig): Promise<OkrBoard | nul
     return null
   }
   const notesByKr = await collectKrProgressNotes(config)
+  const allMilestones = okr.objectives.flatMap((objective) =>
+    objective.keyResults.flatMap((kr) => kr.milestones ?? []),
+  )
+  const doneMilestones = allMilestones.filter((milestone) => milestone.done).length
   return {
     quarter: okr.quarter,
+    generatedAt: format(new Date(), 'yyyy-MM-dd'),
+    overallProgress: allMilestones.length ? Math.round((doneMilestones / allMilestones.length) * 100) : 0,
+    doneMilestones,
+    totalMilestones: allMilestones.length,
     objectives: okr.objectives.map((objective) => ({
       id: objective.id,
       title: objective.title,

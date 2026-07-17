@@ -5,6 +5,7 @@ import {
   AlertCircle,
   BookOpen,
   CalendarClock,
+  Check,
   ChevronLeft,
   ChevronRight,
   CheckCircle2,
@@ -653,19 +654,34 @@ function App() {
     return () => clearTimeout(timer)
   }, [toast])
 
+  async function refreshOkrBoard() {
+    try {
+      const res = await fetch('/api/okr')
+      if (!res.ok) {
+        return
+      }
+      const data = (await res.json()) as { board: OkrBoard | null }
+      setOkrBoard(data.board)
+    } catch {
+      // OKR 加载失败不影响其他页面
+    }
+  }
+
   useEffect(() => {
     if (activeTab !== 'okr') {
       return
     }
     let active = true
-    void fetch('/api/okr')
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data: { board: OkrBoard | null } | null) => {
-        if (active && data) {
-          setOkrBoard(data.board)
+    void (async () => {
+      try {
+        const res = await fetch('/api/okr')
+        if (res.ok && active) {
+          setOkrBoard(((await res.json()) as { board: OkrBoard | null }).board)
         }
-      })
-      .catch(() => undefined)
+      } catch {
+        // OKR 加载失败不影响其他页面
+      }
+    })()
     return () => {
       active = false
     }
@@ -1206,69 +1222,82 @@ function App() {
       {activeTab === 'okr' ? (
         <section className="okrPage">
           {okrBoard ? (
-            okrBoard.objectives.map((objective) => (
-              <article className="panel okrBoardCard" key={objective.id}>
-                <header className="okrBoardHeader">
-                  <span className="okrQuarter">{okrBoard.quarter}</span>
-                  <h2>
+            <>
+              <header className="okrHero panel">
+                <div className="okrHeroLeft">
+                  <span className="okrQuarter">{okrBoard.quarter} 季度</span>
+                  <p className="okrHeroSub">
+                    {okrBoard.doneMilestones}/{okrBoard.totalMilestones} 里程碑完成 · 更新于 {okrBoard.generatedAt}
+                  </p>
+                </div>
+                <div className="okrHeroRight">
+                  <OkrRing progress={okrBoard.overallProgress} size={92} />
+                  <button className="okrRefreshBtn" type="button" onClick={() => void refreshOkrBoard()}>
+                    <RefreshCw size={13} />
+                    刷新
+                  </button>
+                </div>
+              </header>
+              {okrBoard.objectives.map((objective) => (
+                <div className="okrObjectiveBlock" key={objective.id}>
+                  <p className="okrObjectiveTitle">
                     <strong>{objective.id}</strong>
                     {objective.type ? <i className="okrTypeTag">{objective.type}</i> : null}
                     {objective.title}
-                  </h2>
-                </header>
-                <div className="okrKrGrid">
-                  {objective.keyResults.map((kr) => (
-                    <section className="okrKrCard" key={kr.id}>
-                      <div className="okrKrHead">
-                        <div className="okrKrTitle">
-                          <strong>{kr.id}</strong>
-                          {kr.isNew ? <i className="okrNewTag">新</i> : null}
-                          <span>{kr.title}</span>
-                        </div>
-                        {kr.progress !== null ? <span className="okrKrPct">{kr.progress}%</span> : null}
-                      </div>
-                      {kr.progress !== null ? (
-                        <div className="okrProgressTrack">
-                          <div
-                            className={`okrProgressBar ${kr.progress >= 100 ? 'full' : ''}`}
-                            style={{ width: `${kr.progress}%` }}
-                          />
-                        </div>
-                      ) : null}
-                      {kr.milestones.length ? (
-                        <ul className="okrMilestones">
-                          {kr.milestones.map((milestone) => (
-                            <li key={milestone.id} className={milestone.done ? 'done' : ''}>
-                              <label>
-                                <input
-                                  type="checkbox"
-                                  checked={milestone.done}
-                                  onChange={(event) => void toggleMilestone(kr.id, milestone.id, event.target.checked)}
-                                />
-                                <span>{milestone.title}</span>
-                              </label>
-                            </li>
-                          ))}
-                        </ul>
-                      ) : null}
-                      {kr.notes.length ? (
-                        <div className="okrNotes">
-                          <p className="okrNotesLabel">近期推进（来自周报）</p>
-                          {kr.notes.map((note, index) => (
-                            <div className="okrNoteRow" key={`${note.week}-${index}`}>
-                              <span className="okrNoteWeek">{note.week}</span>
-                              <span className="okrNoteText">{note.note}</span>
+                  </p>
+                  <div className="okrKrGrid">
+                    {objective.keyResults.map((kr) => (
+                      <article className="panel okrKrCard" key={kr.id}>
+                        <div className="okrKrHead">
+                          <div className="okrKrTitle">
+                            <div className="okrKrId">
+                              <strong>{kr.id}</strong>
+                              {kr.isNew ? <i className="okrNewTag">新</i> : null}
                             </div>
-                          ))}
+                            <span>{kr.title}</span>
+                          </div>
+                          {kr.progress !== null ? <OkrRing progress={kr.progress} size={62} /> : null}
                         </div>
-                      ) : (
-                        <p className="okrNotesEmpty">周报里还没有对齐到该 KR 的进展。</p>
-                      )}
-                    </section>
-                  ))}
+                        {kr.milestones.length ? (
+                          <ul className="okrMilestones">
+                            {kr.milestones.map((milestone) => (
+                              <li key={milestone.id} className={milestone.done ? 'done' : ''}>
+                                <label>
+                                  <input
+                                    type="checkbox"
+                                    checked={milestone.done}
+                                    onChange={(event) => void toggleMilestone(kr.id, milestone.id, event.target.checked)}
+                                  />
+                                  <span className="okrCheckbox" aria-hidden="true">
+                                    {milestone.done ? <Check size={11} /> : null}
+                                  </span>
+                                  <span className="okrMilestoneText">{milestone.title}</span>
+                                </label>
+                              </li>
+                            ))}
+                          </ul>
+                        ) : null}
+                        <div className="okrNotes">
+                          <p className="okrNotesLabel">近期推进 · 来自周报</p>
+                          {kr.notes.length ? (
+                            <ol className="okrTimeline">
+                              {kr.notes.map((note, index) => (
+                                <li key={`${note.week}-${index}`}>
+                                  <span className="okrNoteWeek">{note.week}</span>
+                                  <span className="okrNoteText">{note.note}</span>
+                                </li>
+                              ))}
+                            </ol>
+                          ) : (
+                            <p className="okrNotesEmpty">周报里还没有对齐到该 KR 的进展。</p>
+                          )}
+                        </div>
+                      </article>
+                    ))}
+                  </div>
                 </div>
-              </article>
-            ))
+              ))}
+            </>
           ) : (
             <div className="panel okrEmpty">
               <p>未配置季度 OKR。在 <code>.data/okr.json</code> 填入 objectives 即可显示；里程碑用于计算进度，周报的「OKR 进展」小节会自动作为佐证挂到对应 KR 下。</p>
@@ -3539,6 +3568,27 @@ function stripDistributionSection(markdown: string): string {
 }
 
 /** 卡片列表只显示干净标题；重点标记 🔴 保留在 markdown 与详情弹窗中。 */
+/** OKR 进度环：r=15.9 时周长≈100，strokeDasharray 直接用百分比。 */
+function OkrRing({ progress, size }: { progress: number; size: number }) {
+  const tone = progress >= 100 ? 'full' : progress >= 50 ? 'mid' : 'low'
+  return (
+    <div className="okrRing" style={{ width: size, height: size }}>
+      <svg viewBox="0 0 36 36" className={`okrRingSvg ${tone}`}>
+        <circle className="okrRingBg" cx="18" cy="18" r="15.9155" />
+        <circle
+          className="okrRingFg"
+          cx="18"
+          cy="18"
+          r="15.9155"
+          strokeDasharray={`${progress} 100`}
+          transform="rotate(-90 18 18)"
+        />
+      </svg>
+      <span className="okrRingLabel">{progress}%</span>
+    </div>
+  )
+}
+
 function stripImportanceMark(requirement: string): string {
   return requirement.replace(/^🔴\s*/, '').trim()
 }

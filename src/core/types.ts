@@ -180,6 +180,13 @@ export interface OkrKrView extends OkrKeyResult {
 
 export interface OkrBoard {
   quarter: string
+  /** 看板构建日期（yyyy-MM-dd），用于展示数据新鲜度。 */
+  generatedAt: string
+  /** 全部里程碑加总完成率（0-100）。 */
+  overallProgress: number
+  /** 已完成 / 全部里程碑数。 */
+  doneMilestones: number
+  totalMilestones: number
   objectives: Array<{
     id: string
     title: string
