@@ -19,15 +19,24 @@ export async function writeLaunchdPlist(config: AgentConfig): Promise<string> {
   <array>
     <string>/bin/zsh</string>
     <string>-lc</string>
-    <string>export PATH=/Users/litianyu/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin; cd ${escapeXml(projectRoot)} &amp;&amp; npm run agent -- heal; npm run agent -- report; npm run agent -- weekly; npm run agent -- discover</string>
+    <string>export PATH=/Users/litianyu/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin; cd ${escapeXml(projectRoot)} &amp;&amp; npm run agent -- heal; if [ "$(date +%H)" -ge ${Math.max(hour - 1, 0)} ]; then npm run agent -- report; npm run agent -- weekly; npm run agent -- discover; fi</string>
   </array>
+  <!-- 触发两次：午间只跑 heal（夜间 LLM 故障最晚次日中午自愈），晚间跑完整链 -->
   <key>StartCalendarInterval</key>
-  <dict>
-    <key>Hour</key>
-    <integer>${hour}</integer>
-    <key>Minute</key>
-    <integer>${minute}</integer>
-  </dict>
+  <array>
+    <dict>
+      <key>Hour</key>
+      <integer>12</integer>
+      <key>Minute</key>
+      <integer>30</integer>
+    </dict>
+    <dict>
+      <key>Hour</key>
+      <integer>${hour}</integer>
+      <key>Minute</key>
+      <integer>${minute}</integer>
+    </dict>
+  </array>
   <!-- 周末由程序内 isWeekend 判断跳过，plist 仍每日触发 -->
   <key>StandardOutPath</key>
   <string>${escapeXml(join(config.dataDir, 'launchd.out.log'))}</string>
