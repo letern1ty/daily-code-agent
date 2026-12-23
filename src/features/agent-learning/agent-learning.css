@@ -1,0 +1,85 @@
+.agentLearning { max-width: 1640px; margin: 0 auto; }
+.learningHero { display: grid; grid-template-columns: minmax(0, 1fr) 240px; gap: 36px; padding: 30px; background: linear-gradient(115deg, #fff 40%, #eaf5ee); }
+.learningKicker { display: flex; align-items: center; gap: 7px; color: #397356; font-size: 12px; font-weight: 700; }
+.learningHero h2 { margin: 13px 0 12px; font-size: 28px; line-height: 1.3; letter-spacing: -.5px; }
+.learningHeroIntro > p { max-width: 720px; color: #53675b; line-height: 1.9; font-size: 14px; }
+.learningSignals { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 20px; }
+.learningSignals span { border: 1px solid #d9e8de; border-radius: 6px; padding: 5px 11px; color: #3a6250; background: #f9fcfa; font-size: 12px; }
+.learningSummary { align-self: center; display: grid; gap: 12px; }
+.learningSummary strong { font-size: 38px; font-weight: 750; color: #244f39; }
+.learningSummary small { font-size: 14px; font-weight: 500; color: #66796d; }
+.learningSummary progress { width: 100%; height: 8px; accent-color: #2d6a4b; }
+.learningSummary p { font-size: 12px; color: #62766a; line-height: 1.7; }
+.agentLearning button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; border-radius: 7px; padding: 9px 12px; font-size: 13px; }
+.agentLearning button:disabled { cursor: default; opacity: .5; transform: none; }
+.agentLearning button:focus-visible, .agentLearning a:focus-visible, .agentLearning input:focus-visible, .agentLearning textarea:focus-visible { outline: 3px solid #78aa8d; outline-offset: 3px; }
+.agentLearning .learningPrimary { background: #2d6a4b; border-color: #2d6a4b; color: #fff; }
+.learningToolbar { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin: 20px 0 9px; }
+.learningToolbar > div { display: flex; gap: 7px; }
+.learningToolbar button[aria-pressed="true"] { background: #e4f1e9; border-color: #bbd6c6; color: #255a3e; }
+.learningStorageHint { font-size: 12px; color: #66766b; line-height: 1.8; margin-bottom: 18px; }
+.learningWarning, .learningNotice { padding: 12px 16px; margin: 12px 0; border: 1px solid #e8d4a7; background: #fff7e6; border-radius: 8px; font-size: 13px; line-height: 1.8; }
+.learningNotice { border-color: #c9dfd0; background: #edf7f0; }
+.learningWorkspace { display: grid; grid-template-columns: 288px minmax(0, 1fr); align-items: start; gap: 18px; }
+.learningSyllabus { padding: 18px 12px; }
+.learningSyllabusTitle { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 0 6px 20px; }
+.learningSyllabus h3, .learningPhaseCard h3, .learningOverviewIntro h3 { margin: 0; font-size: 16px; }
+.learningSyllabusTitle > span { font-size: 11px; color: #78877c; }
+.learningSyllabus section + section { margin-top: 20px; }
+.learningSyllabus h4 { margin: 0 8px 8px; font-size: 12px; color: #65796c; }
+.learningSyllabus ol, .learningPhaseCard ul { padding: 0; margin: 0; list-style: none; }
+.learningSyllabus li + li { margin-top: 3px; }
+.learningSyllabus button { width: 100%; text-align: left; justify-content: flex-start; padding: 9px 8px; background: transparent; border-color: transparent; color: #526359; line-height: 1.6; }
+.learningSyllabus button[aria-current="step"] { background: #e8f3ec; border-color: #d4e6db; color: #24593e; font-weight: 700; }
+.learningLessonNumber { display: flex; flex: 0 0 25px; align-items: center; font-size: 11px; color: #567963; }
+.learningLesson { padding: 28px 36px; overflow: hidden; }
+.learningLessonHeader h2 { font-size: 25px; line-height: 1.5; margin: 12px 0 8px; }
+.learningDuration { font-size: 12px; color: #788579; line-height: 1.8; }
+.learningGoal { background: #f1f7f3; border-left: 3px solid #74a38a; padding: 16px 18px; margin: 22px 0; font-size: 14px; }
+.learningGoal strong { color: #315f44; font-size: 12px; }
+.learningGoal p { margin-top: 8px; line-height: 1.9; }
+.learningMarkdown { color: #36473c; font-size: 14px; line-height: 1.95; overflow-wrap: anywhere; }
+.learningMarkdown h2 { margin: 28px 0 12px; padding-bottom: 9px; font-size: 17px; border-bottom: 1px solid #e7eee9; }
+.learningMarkdown h3 { margin: 22px 0 10px; font-size: 15px; }
+.learningMarkdown p { margin: 10px 0; }
+.learningMarkdown ol, .learningMarkdown ul { padding-left: 24px; margin: 12px 0; }
+.learningMarkdown li { padding-left: 4px; margin: 9px 0; }
+.learningMarkdown a { color: #27694a; text-underline-offset: 3px; }
+.learningMarkdown pre { max-width: 100%; overflow-x: auto; padding: 16px; border-radius: 7px; background: #f1f5f2; }
+.learningMarkdown code { background: #f0f4f1; padding: 2px 4px; border-radius: 4px; }
+.learningAcceptance { margin-top: 32px; padding: 22px; border: 1px solid #d9e8de; border-radius: 8px; background: #fbfdfb; }
+.learningAcceptance h3 { margin: 0 0 8px; font-size: 17px; }
+.learningAcceptance > p, .learningNotes > p { font-size: 12px; line-height: 1.8; color: #738277; margin: 8px 0 14px; }
+.learningAcceptance label { display: flex; align-items: flex-start; gap: 10px; font-size: 14px; line-height: 1.8; padding: 8px 0; cursor: pointer; }
+.learningAcceptance input { flex-shrink: 0; width: 16px; height: 16px; margin-top: 4px; accent-color: #2d6a4b; }
+.learningNotes { margin-top: 28px; }
+.learningNotes > label { font-size: 17px; font-weight: 700; }
+.learningNotes textarea { box-sizing: border-box; width: 100%; min-height: 150px; border: 1px solid #d6e1d9; border-radius: 8px; padding: 14px; font: inherit; font-size: 14px; line-height: 1.8; resize: vertical; color: #263b2e; background: #fff; }
+.learningLessonFooter { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 9px; margin-top: 22px; }
+.learningCompletionHint { text-align: center; font-size: 12px; line-height: 1.8; color: #7a887e; margin-top: 10px; }
+.learningSource { margin-top: 25px; padding-top: 14px; border-top: 1px solid #edf1ee; color: #7b887f; font-size: 11px; overflow-wrap: anywhere; }
+.learningOverview { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+.learningOverviewIntro { grid-column: 1 / -1; padding: 25px; }
+.learningOverviewIntro p, .learningPhaseCard > p { margin-top: 12px; color: #65786a; font-size: 13px; line-height: 1.9; }
+.learningPhaseCard { padding: 25px; }
+.learningPhaseCard h3 { margin-top: 10px; }
+.learningPhaseCard ul { margin-top: 18px; }
+.learningPhaseCard li + li { border-top: 1px solid #edf2ee; }
+.learningPhaseCard button { width: 100%; justify-content: space-between; border-color: transparent; background: transparent; padding: 12px 0; text-align: left; line-height: 1.7; }
+.learningPhaseCard button svg { flex-shrink: 0; color: #5b866c; }
+@media (max-width: 1050px) {
+  .learningWorkspace { grid-template-columns: 235px minmax(0, 1fr); }
+  .learningLesson { padding: 25px; }
+}
+@media (max-width: 720px) {
+  .learningShell .viewTabs { flex-wrap: wrap; }
+  .learningHero { grid-template-columns: 1fr; gap: 24px; padding: 22px; }
+  .learningSummary { max-width: 320px; }
+  .learningHero h2 { font-size: 24px; }
+  .learningWorkspace, .learningOverview { grid-template-columns: 1fr; }
+  .learningSyllabus { max-height: 280px; overflow-y: auto; }
+  .learningToolbar { align-items: flex-start; flex-wrap: wrap; }
+  .learningLesson { padding: 20px; }
+  .learningLessonHeader h2 { font-size: 22px; }
+  .learningAcceptance { padding: 16px; }
+}

@@ -1,10 +1,13 @@
-import { readdir, readFile } from 'node:fs/promises'
+import { readdir } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
+import { createReadStream } from 'node:fs'
 import { execFile } from 'node:child_process'
 import { join } from 'node:path'
+import { createInterface } from 'node:readline'
 import { homedir } from 'node:os'
 import { promisify } from 'node:util'
 import { addDays, format } from 'date-fns'
+import { isNewCodexTokenEvent, type CodexTokenEventState } from './codexTokenEvent'
 import type { CodingTokenUsage, CodingToolTokenSource, TokenUsage } from './types'
 
 const execFileAsync = promisify(execFile)
@@ -25,6 +28,7 @@ interface JsonRecord {
     type?: string
     info?: {
       last_token_usage?: CodexUsage
+      total_token_usage?: { total_tokens?: number }
     }
   }
   message?: {
@@ -93,8 +97,12 @@ async function collectCodexUsage(root: string, window: { start: Date; end: Date 
 
   const sessionRoot = join(root, 'sessions')
   for (const file of await listFiles(sessionRoot, (path) => path.endsWith('.jsonl'))) {
+    const tokenEventState: CodexTokenEventState = {}
     await readJsonl(file, (record) => {
-      if (record.type !== 'event_msg' || record.payload?.type !== 'token_count' || !isInWindow(record.timestamp, window)) {
+      if (record.type !== 'event_msg' || record.payload?.type !== 'token_count') {
+        return
+      }
+      if (!isNewCodexTokenEvent(record.payload.info, tokenEventState) || !isInWindow(record.timestamp, window)) {
         return
       }
       const usage = record.payload.info?.last_token_usage
@@ -256,16 +264,26 @@ async function listFiles(root: string, predicate: (path: string) => boolean): Pr
 }
 
 async function readJsonl(file: string, onRecord: (record: JsonRecord) => void): Promise<void> {
-  const content = await readFile(file, 'utf8')
-  for (const line of content.split('\n')) {
-    if (!line.trim()) {
-      continue
+  const stream = createReadStream(file, { encoding: 'utf8' })
+  const rl = createInterface({
+    input: stream,
+    crlfDelay: Infinity,
+  })
+  try {
+    for await (const rawLine of rl) {
+      const line = rawLine.trim()
+      if (!line) {
+        continue
+      }
+      try {
+        onRecord(JSON.parse(line) as JsonRecord)
+      } catch {
+        // Ignore partial or non-JSON log lines.
+      }
     }
-    try {
-      onRecord(JSON.parse(line) as JsonRecord)
-    } catch {
-      // Ignore partial or non-JSON log lines.
-    }
+  } finally {
+    rl.close()
+    stream.destroy()
   }
 }
 

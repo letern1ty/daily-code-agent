@@ -1,9 +1,42 @@
 import { describe, expect, test } from 'vitest'
 import type { AgentConfig } from './config'
-import { normalizeProduced, summarizeWorkItems } from './summarize'
+import { isDeepSeekChat, normalizeProduced, summarizeWorkItems } from './summarize'
 import type { WorkItem } from './types'
+import { renderDailyMarkdown } from './renderMarkdown'
 
 describe('summarizeWorkItems', () => {
+  test('same requirement never merges company and personal progress', async () => {
+    const items: WorkItem[] = [
+      { project: 'company', requirement: '同名需求', progress: '公司页面完成联调', text: '公司页面完成联调', source: 'commit', confidence: 'high' },
+      { project: 'personal', requirement: '同名需求', progress: '个人实验记录私有内容', text: '个人实验记录私有内容', source: 'commit', confidence: 'high' },
+    ]
+    const projects = [
+      { name: 'company', path: '/work/company', kind: 'git' as const, category: 'work' as const },
+      { name: 'personal', path: '/personal/personal', kind: 'git' as const, category: 'personal' as const },
+    ]
+    const result = await summarizeWorkItems(items, [], { llmApiKey: undefined, llmModel: 'demo' } as AgentConfig, projects)
+    expect(result.items).toHaveLength(2)
+    const markdown = renderDailyMarkdown({ date: '2026-10-19', items: result.items, tags: [], projectCategories: { company: 'work', personal: 'personal' } })
+    const companySection = markdown.split('## company\n')[1]?.split('## personal（个人）')[0]
+    expect(companySection).toContain('公司页面完成联调')
+    expect(companySection).not.toContain('个人实验记录私有内容')
+  })
+
+  test('fallback summary retains direct source IDs when merging related changes', async () => {
+    const result = await summarizeWorkItems([
+      { project: 'demo', text: '完成页面入口调整', source: 'commit', confidence: 'high', requirement: '页面入口调整', sourceId: 'source-a', files: ['src/a.ts'] },
+      { project: 'demo', text: '补充页面入口验证', source: 'commit', confidence: 'high', requirement: '页面入口调整', sourceId: 'source-b', files: ['src/b.ts'] },
+    ], [], { llmApiKey: undefined, llmModel: 'demo' } as AgentConfig)
+    expect(result.items).toHaveLength(1)
+    expect(result.items[0]).toMatchObject({ sourceIds: ['source-a', 'source-b'], sourceLinkMethod: 'direct' })
+  })
+
+  test('only enables DeepSeek-specific chat options for the official DeepSeek endpoint', () => {
+    expect(isDeepSeekChat({ llmBaseUrl: 'https://api.deepseek.com', llmModel: 'deepseek-v4-flash' })).toBe(true)
+    expect(isDeepSeekChat({ llmBaseUrl: 'https://api.openai.com/v1', llmModel: 'gpt-4.1-mini' })).toBe(false)
+    expect(isDeepSeekChat({ llmBaseUrl: 'not-a-url', llmModel: 'deepseek-v4-flash' })).toBe(false)
+  })
+
   test('fallback summary rewrites commit-like text into daily report items', async () => {
     const items: WorkItem[] = [
       {
@@ -239,6 +272,19 @@ describe('summarizeWorkItems', () => {
 
     expect(result.items.some((item) => item.project === 'iceberg')).toBe(true)
     expect(result.items.some((item) => item.project === 'claude-code')).toBe(true)
+  })
+
+  test('merges duplicate project requirements from separate summary passes into one concise item', async () => {
+    const result = await summarizeWorkItems(
+      [
+        { project: 'iceberg', text: '接入活动中心列表接口', source: 'commit', confidence: 'high', requirement: '活动中心接口接入', progress: '接入活动中心列表接口' },
+        { project: 'iceberg', text: '补充活动中心列表接口错误处理', source: 'qa', confidence: 'medium', requirement: '活动中心接口接入', progress: '补充活动中心列表接口错误处理' },
+      ],
+      [],
+      { llmApiKey: undefined } as AgentConfig,
+    )
+    expect(result.items).toHaveLength(1)
+    expect(result.items[0].progress).toContain('错误处理')
   })
 
   test('produced derived from git quotepath-escaped paths strips stray quotes and dedups modules', async () => {

@@ -130,12 +130,16 @@ function formatSource(items: WorkItem[]): string {
 function formatTypeLabel(items: WorkItem[]): string {
   const hasCode = items.some((item) => CODE_SOURCES.has(item.source))
   const hasQa = items.some((item) => item.source === 'qa')
+  const hasManual = items.some((item) => item.source === 'manual')
   const labels: string[] = []
   if (hasCode) {
     labels.push('代码改动')
   }
   if (hasQa) {
     labels.push('QA结论')
+  }
+  if (hasManual) {
+    labels.push('人工录入')
   }
   return labels.length ? `（${labels.join('、')}）` : ''
 }

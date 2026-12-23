@@ -28,14 +28,15 @@ const REQUIREMENT_NAMING_RULE = [
 // QA 会把代码改动挤出输出之外；因此拆成两条独立的汇总通道（各自的 prompt + 独立预算 + 独立
 // LLM 调用），在 summarizeWorkItems 里分别跑、结果直接拼接，代码改动不会再被 QA 挤没。
 const CODE_SYSTEM_PROMPT = [
-  '你是研发日报助手，把代码变更整理成开发者自己回顾的需求进度日报。输出纯 JSON：{"items":[{"requirement":"","progress":"","produced":"","project":"","module":"","importance":"high|normal"}],"reportTags":[{"id":"","label":"","group":"","reason":"","confidence":"high|medium|low"}]}。',
-  'requirement 是需求名。progress 是语义化人能读的进度（25-80 字，说明做到哪一步）。produced 是必填字段，产出物（模块/能力/接口/组件，顿号分隔），从 evidence 文件路径提炼模块名，无产出时填空字符串。project/module 用于追溯来源。',
+  '你是研发日报助手，把代码变更整理成开发者自己回顾的需求进度日报。输出纯 JSON：{"items":[{"requirement":"","progress":"","produced":"","project":"","module":"","importance":"high|normal","sourceIds":[]}],"reportTags":[{"id":"","label":"","group":"","reason":"","confidence":"high|medium|low"}]}。',
+  '每个输出条目的 sourceIds 必须从输入 items 的 sourceId 中逐字选择，只列出实际支持这条结论的来源；无法确定就给空数组，禁止编造来源编号。',
+  'requirement 是具体需求名。progress 必须用“动作 + 对象 + 结果/状态”写成一条可回顾的事实（25-70 字），避免“完成开发/功能优化/相关调整”等空话，不重复项目名，不把多个无关子任务塞进同一句。produced 是必填字段，产出物（模块/能力/接口/组件，顿号分隔），从 evidence 文件路径提炼模块名，无产出时填空字符串。project/module 用于追溯来源。',
   REQUIREMENT_NAMING_RULE,
   '核心规则：严禁把 text 或 evidence 原文直接当 progress。text 是低信息占位符，必须从 evidence 重新生成语义化进度。',
   '未提交 diff 的 evidence 是"文件路径: 代码行"格式，必须重写成"做了什么"。例如 "src/index.ts: import somRegister; somRegister(server);" → "接入活动中心 som 模块注册"。',
   '如果 evidence 内容太薄（比如只有文件名、没有具体代码行），无法判断具体做了什么，禁止直接复读 text 里"未提交改动涉及 N 个文件"这种占位句式；改为从文件路径归纳出改动方向（比如"调整 hooks 层多个文件的状态逻辑"），并如实反映信息有限，不能编造没有依据的细节。',
   IMPORTANCE_RULE,
-  '合并同需求改动，items 总数控制在 10 条以内，超出时按需求主题进一步合并；过滤版本号、CLAUDE.md、README、update version 等低信息；不写概览/风险/提交数/收益话术；只能根据输入事实总结不得虚构。',
+  '合并同需求改动，items 总数控制在 10 条以内，超出时按需求主题进一步合并；同一项目同一需求只输出一条，代码改动与 QA 结论若描述同一件事也要合并；过滤版本号、CLAUDE.md、README、update version 等低信息；不写概览/风险/提交数/收益话术；只能根据输入事实总结不得虚构。',
   REPORT_TAGS_RULE,
   '',
   '转换示例（务必学习从 evidence 重写的能力）：',
@@ -47,8 +48,9 @@ const CODE_SYSTEM_PROMPT = [
 ].join('\n')
 
 const QA_SYSTEM_PROMPT = [
-  '你是研发日报助手，把研发问答讨论整理成开发者自己回顾的结论条目。输出纯 JSON：{"items":[{"requirement":"","progress":"","produced":"","project":"","module":"问答记录","importance":"high|normal"}],"reportTags":[{"id":"","label":"","group":"","reason":"","confidence":"high|medium|low"}]}。',
-  'requirement 是结论名。progress 是语义化人能读的结论（25-80 字）。produced 是产出物（方案/结论名，顿号分隔），无产出时填空字符串。project 必须原样保留输入 item 的 project 字段（已按会话目录归属到真实项目），严禁改写成工具名或其他项目。',
+  '你是研发日报助手，把研发问答讨论整理成开发者自己回顾的结论条目。输出纯 JSON：{"items":[{"requirement":"","progress":"","produced":"","project":"","module":"问答记录","importance":"high|normal","sourceIds":[]}],"reportTags":[{"id":"","label":"","group":"","reason":"","confidence":"high|medium|low"}]}。',
+  '每个输出条目的 sourceIds 只能引用输入 items 的 sourceId；无法确定就给空数组，不得编造来源编号。',
+  'requirement 是结论名。progress 必须用“结论/动作 + 对象 + 影响”写成一条可回顾的事实（25-70 字），避免复述对话语气和空泛的“确认/优化”。produced 是产出物（方案/结论名，顿号分隔），无产出时填空字符串。project 必须原样保留输入 item 的 project 字段（已按会话目录归属到真实项目），严禁改写成工具名或其他项目。',
   REQUIREMENT_NAMING_RULE,
   '核心规则：evidence 是对话片段，必须提炼成结论决策，丢弃"我/你/刚才/收到/可以/有什么/让我"等对话语气和 markdown 表格；无法提炼成结论的问答条目直接跳过不输出。',
   '纯准备动作不能单独成条：仅创建/切换分支、安装依赖、配置环境、启动服务、打开页面这类没有实质产出的动作直接丢弃，或并入其服务的需求条目一句话带过。',
@@ -87,10 +89,35 @@ export async function summarizeWorkItems(
   })
 
   return {
-    items: [...codeResult.items, ...qaResult.items],
+    items: mergeSummaryItems([...codeResult.items, ...qaResult.items]),
     reportTags: mergeReportTagLists(codeResult.reportTags, qaResult.reportTags),
     tokenUsage: sumTokenUsage(codeResult.tokenUsage, qaResult.tokenUsage),
   }
+}
+
+/** 模型两路输出可能分别描述同一项目/需求，日报只保留一条并合并可读事实。 */
+function mergeSummaryItems(items: WorkItem[]): WorkItem[] {
+  const merged = new Map<string, WorkItem>()
+  for (const item of items) {
+    const key = `${item.project}:${item.requirement ?? item.text}`
+    const existing = merged.get(key)
+    if (!existing) {
+      merged.set(key, item)
+      continue
+    }
+    const progress = uniqueValues([existing.progress ?? existing.text, item.progress ?? item.text]).join('；')
+    merged.set(key, {
+      ...existing,
+      progress: truncateProgress(progress),
+      text: truncateProgress(progress),
+      produced: uniqueValues([existing.produced ?? '', item.produced ?? '']).filter(Boolean).join('、') || undefined,
+      importance: existing.importance === 'high' || item.importance === 'high' ? 'high' : 'normal',
+      files: uniqueValues([...(existing.files ?? []), ...(item.files ?? [])]).slice(0, 40),
+      evidence: uniqueValues([...(existing.evidence ?? []), ...(item.evidence ?? [])]).slice(0, 12),
+      sourceIds: uniqueValues([...(existing.sourceIds ?? []), ...(item.sourceIds ?? [])]),
+    })
+  }
+  return Array.from(merged.values())
 }
 
 interface SummaryPassOptions {
@@ -109,7 +136,7 @@ async function summarizePass(
   const requestPayload = buildSummaryPayload(compacted, tags, projects)
   // 没配 key 是预期内的规则模式；没有可汇总内容时也无需调用模型。
   if (!config.llmApiKey || compacted.length === 0) {
-    const fallbackItems = fallbackSummarizeItems(compacted)
+    const fallbackItems = fallbackSummarizeItems(compacted, projects)
     const reportTags = inferReportTags(fallbackItems, tags)
     return {
       items: fallbackItems,
@@ -130,6 +157,9 @@ async function summarizePass(
         client.chat.completions.create({
           model: config.llmModel,
           temperature: 0.15,
+          // DeepSeek V4 默认开启思考模式；日报是结构化压缩任务，开启后会显著拉长
+          // 首 token/完整 JSON 的生成时间，容易在后台任务的 120s 超时内失败。
+          ...(isDeepSeekChat(config) ? { thinking: { type: 'disabled' as const } } : {}),
           // 强制合法 JSON，避免模型输出截断/未转义引号导致解析失败。
           response_format: { type: 'json_object' },
           messages: [
@@ -153,8 +183,18 @@ async function summarizePass(
       text?: string
       module?: string
       importance?: string
+      sourceIds?: string[]
     }>
     reportTags?: ReportTag[]
+  }
+  const categoryByProject = new Map(projects.map((project) => [project.name, project.category]))
+  const sourceProjects = new Set(compacted.map((item) => item.project))
+  if ((parsed.items ?? []).some((item) => {
+    const parts = item.project?.split('、').map((part) => part.trim()).filter(Boolean) ?? []
+    return !parts.length || parts.some((part) => !sourceProjects.has(part) || !categoryByProject.has(part)) ||
+      new Set(parts.map((part) => categoryByProject.get(part))).size > 1
+  })) {
+    throw new Error('模型输出跨归属或未知项目，已拒绝混合汇总')
   }
   const summaryItems = fallbackSummarizeItems(
     compactItems(
@@ -170,13 +210,22 @@ async function summarizePass(
           progress: item.progress ?? item.text,
           produced: normalizeProduced(item.produced),
           importance: normalizeImportance(item.importance),
+          sourceIds: Array.isArray(item.sourceIds) ? item.sourceIds.filter((id) =>
+            typeof id === 'string' && compacted.some((source) =>
+              source.sourceId === id && item.project.split('、').map((part) => part.trim()).includes(source.project),
+            ),
+          ) : [],
+          sourceLinkMethod: 'model' as const,
         })),
-    ),
+    ), projects,
   )
   if (!summaryItems.length) {
     throw new Error('模型未返回有效汇总结果')
   }
-  const finalItems = enrichProduced(summaryItems, compacted)
+  const finalItems = enrichProduced(summaryItems, compacted).map((item) => ({
+    ...item,
+    sourceLinkMethod: item.sourceIds?.length ? 'model' as const : 'unlinked' as const,
+  }))
   const reportTags = normalizeReportTags(parsed.reportTags, tags, finalItems)
   return {
     items: finalItems,
@@ -184,6 +233,18 @@ async function summarizePass(
     tokenUsage:
       normalizeOpenAITokenUsage(response.usage, config.llmModel) ??
       estimateTokenUsage(requestPayload, { items: finalItems, reportTags }, config.llmModel),
+  }
+}
+
+export function isDeepSeekChat(config: Pick<AgentConfig, 'llmBaseUrl' | 'llmModel'>): boolean {
+  return /(^|\.)deepseek\.com$/i.test(safeHostname(config.llmBaseUrl)) && /^deepseek-/i.test(config.llmModel)
+}
+
+function safeHostname(baseUrl: string): string {
+  try {
+    return new URL(baseUrl).hostname
+  } catch {
+    return ''
   }
 }
 
@@ -393,16 +454,22 @@ function isLowSignalItem(text: string): boolean {
   )
 }
 
-function fallbackSummarizeItems(items: WorkItem[]): WorkItem[] {
+function fallbackSummarizeItems(items: WorkItem[], projects: ProjectInfo[] = []): WorkItem[] {
+  const categoryByProject = new Map(projects.map((project) => [project.name, project.category]))
   const requirementGroups = items.reduce<Record<string, WorkItem[]>>((acc, item) => {
     const requirement = item.requirement ?? inferRequirement(item)
-    acc[requirement] ??= []
-    acc[requirement].push({ ...item, requirement, progress: item.progress ?? item.text })
+    // 同名需求可跨公司与个人项目，但两类进度不能合成同一条再复制到各项目区块。
+    const categories = item.project.split('、').map((name) => categoryByProject.get(name.trim()) ?? 'unknown')
+    const boundary = categories.every((category) => category === categories[0]) ? categories[0] : `mixed:${item.project}`
+    const key = `${boundary}\u0000${requirement}`
+    acc[key] ??= []
+    acc[key].push({ ...item, requirement, progress: item.progress ?? item.text })
     return acc
   }, {})
 
-  return Object.entries(requirementGroups).map(([requirement, requirementItems]) => {
+  return Object.values(requirementGroups).map((requirementItems) => {
     const [first] = requirementItems
+    const requirement = first.requirement ?? inferRequirement(first)
     const produced = inferProduced(requirementItems)
     const mergedProgress = mergeProgressTexts(requirementItems.map((item) => item.progress ?? item.text))
     const progress = isParrotedPlaceholder(mergedProgress)
@@ -420,6 +487,8 @@ function fallbackSummarizeItems(items: WorkItem[]): WorkItem[] {
       importance: resolveImportance(requirementItems),
       files: uniqueValues(requirementItems.flatMap((item) => item.files ?? [])).slice(0, 40),
       evidence: uniqueValues(requirementItems.flatMap((item) => item.evidence ?? [item.text])).slice(0, 12),
+      sourceIds: uniqueValues(requirementItems.flatMap((item) => item.sourceIds ?? (item.sourceId ? [item.sourceId] : []))),
+      sourceLinkMethod: requirementItems.some((item) => item.sourceLinkMethod === 'model') ? 'model' : 'direct',
     }
   })
 }
@@ -502,19 +571,12 @@ function filesToProduced(files: string[]): string | undefined {
 }
 
 function enrichProduced(items: WorkItem[], originalItems: WorkItem[]): WorkItem[] {
-  const filesByProject = new Map<string, string[]>()
-  for (const item of originalItems) {
-    const project = item.project ?? ''
-    const files = filesByProject.get(project) ?? []
-    files.push(...(item.files ?? []))
-    filesByProject.set(project, files)
-  }
+  const originalById = new Map(originalItems.filter((item) => item.sourceId).map((item) => [item.sourceId!, item]))
   return items.map((item) => {
     if (item.produced) {
       return item
     }
-    const projects = item.project?.split('、').map((p) => p.trim()) ?? []
-    const files = projects.flatMap((p) => filesByProject.get(p) ?? [])
+    const files = (item.sourceIds ?? []).flatMap((id) => originalById.get(id)?.files ?? [])
     const produced = filesToProduced(files)
     return produced ? { ...item, produced } : item
   })

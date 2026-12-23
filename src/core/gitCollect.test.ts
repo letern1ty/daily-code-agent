@@ -101,6 +101,30 @@ describe('collectGitWork', () => {
     expect(uncommitted[0].evidence?.[0]).toContain('docs/文档.md')
   })
 
+  test('includes staged and untracked work once, with source labels', async () => {
+    const root = join(tmpdir(), `daily-code-agent-git-staged-${Date.now()}`)
+    await mkdir(root, { recursive: true })
+    await execFileAsync('git', ['init'], { cwd: root })
+    await execFileAsync('git', ['config', 'user.email', 'litianyu@hupu.com'], { cwd: root })
+    await execFileAsync('git', ['config', 'user.name', '李天宇'], { cwd: root })
+    await commit(root, 'tracked.txt', 'v1', 'chore: initial', 'litianyu@hupu.com', '李天宇')
+    await writeFile(join(root, 'tracked.txt'), 'v2 staged')
+    await execFileAsync('git', ['add', 'tracked.txt'], { cwd: root })
+    await writeFile(join(root, 'new.txt'), 'new file')
+    const today = format(new Date(), 'yyyy-MM-dd')
+    const items = await collectGitWork(
+      { name: 'demo', path: root, kind: 'git', category: 'work' },
+      today,
+      { timezone: Intl.DateTimeFormat().resolvedOptions().timeZone, authorEmails: ['litianyu@hupu.com'] } as AgentConfig,
+    )
+    const uncommitted = items.filter((item) => item.source === 'uncommitted_diff')
+    expect(uncommitted).toHaveLength(1)
+    expect(uncommitted[0].files?.sort()).toEqual(['new.txt', 'tracked.txt'])
+    expect(uncommitted[0].evidence?.[0]).toContain('已暂存')
+    expect(uncommitted[0].evidence?.[0]).toContain('新文件 1 个')
+    expect(uncommitted[0].evidence?.[0]).not.toContain('new file')
+  })
+
   test('only includes uncommitted work for the current day', () => {
     expect(shouldCollectUncommitted('2026-06-04', '2026-06-04')).toBe(true)
     expect(shouldCollectUncommitted('2026-06-03', '2026-06-04')).toBe(false)

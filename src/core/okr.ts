@@ -27,7 +27,7 @@ export async function buildOkrBoard(config: AgentConfig): Promise<OkrBoard | nul
   if (!okr) {
     return null
   }
-  const notesByKr = await collectKrProgressNotes(config)
+  const notesByKr = await collectKrProgressNotes(config, okr.quarter)
   const allMilestones = okr.objectives.flatMap((objective) =>
     objective.keyResults.flatMap((kr) => kr.milestones ?? []),
   )
@@ -80,7 +80,7 @@ export async function setMilestoneDone(
 }
 
 /** 从 reports/weekly 各周周报的「## OKR 进展」小节，按 KR 编号抽取每周该 KR 的进展摘要。 */
-async function collectKrProgressNotes(config: AgentConfig): Promise<Map<string, KrProgressNote[]>> {
+async function collectKrProgressNotes(config: AgentConfig, quarter: string): Promise<Map<string, KrProgressNote[]>> {
   const weeklyDir = join(config.reportDir, 'weekly')
   const result = new Map<string, KrProgressNote[]>()
   let files: string[]
@@ -92,6 +92,7 @@ async function collectKrProgressNotes(config: AgentConfig): Promise<Map<string, 
   const weeks = files
     .map((file) => WEEKLY_FILE_PATTERN.exec(file))
     .filter((match): match is RegExpExecArray => Boolean(match))
+    .filter((match) => isWeekWithinQuarter(match[1], match[2], quarter))
     .sort((a, b) => b[1].localeCompare(a[1])) // 按周起始日倒序
   for (const match of weeks) {
     let markdown: string
@@ -109,6 +110,17 @@ async function collectKrProgressNotes(config: AgentConfig): Promise<Map<string, 
     }
   }
   return result
+}
+
+/** 周报没有逐日 KR 归属；只纳入完整落在该季度内的周，避免跨季度周混入其他季度进展。 */
+export function isWeekWithinQuarter(from: string, to: string, quarter: string): boolean {
+  const match = /^(\d{4})\s*Q([1-4])$/i.exec(quarter.trim())
+  if (!match) return false
+  const year = Number(match[1])
+  const month = (Number(match[2]) - 1) * 3 + 1
+  const start = `${year}-${String(month).padStart(2, '0')}-01`
+  const end = format(new Date(year, month + 2, 0), 'yyyy-MM-dd')
+  return from >= start && to <= end
 }
 
 /** 解析一份周报的「## OKR 进展」小节，返回 [KR编号, 进展文本] 列表。 */

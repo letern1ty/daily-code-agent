@@ -1,8 +1,8 @@
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, test } from 'vitest'
-import { resolveQaProject } from './report'
-import type { ProjectInfo } from './types'
+import { collectProjectTokenUsage, resolveQaProject } from './report'
+import type { ProjectInfo, QaRecord } from './types'
 
 const projects: ProjectInfo[] = [
   { name: 'va-lottery-fed', path: '/Users/litianyu/code/va-lottery-fed', kind: 'git', category: 'work' },
@@ -112,5 +112,30 @@ describe('resolveQaProject', () => {
     expect(resolveQaProject({ cwd: '/Users/litianyu/code/va-lottery-fed-v2' }, projects, scanRoots)).toBe(
       'va-lottery-fed-v2',
     )
+  })
+})
+
+describe('collectProjectTokenUsage', () => {
+  test('aggregates session tokens by actual project and keeps unknown work transparent', () => {
+    const record = (overrides: Partial<QaRecord>): QaRecord => ({
+      id: 'r1', date: '2026-09-02', tool: 'codex', sessionId: 's1', sourcePath: '/tmp/s1',
+      startedAt: '2026-09-02T01:00:00.000Z', endedAt: '2026-09-02T02:00:00.000Z', cwd: '/Users/litianyu/code/iceberg',
+      userSummary: '', assistantSummary: '', usefulness: 'useful', usefulnessReason: '', decisionMethod: 'rules', evidence: [],
+      tokenUsage: { inputTokens: 10, cacheReadTokens: 2, cacheCreationTokens: 0, outputTokens: 4, reasoningOutputTokens: 0, reportedTotalTokens: 14, allTokens: 16 },
+      includedInReport: true, modifiedPaths: ['/Users/litianyu/code/va-lottery-fed/src/index.ts'], ...overrides,
+    })
+    const usage = collectProjectTokenUsage([
+      record({}),
+      record({ id: 'r2', tool: 'claude-code', modifiedPaths: [], cwd: '/Users/litianyu/code/iceberg', tokenUsage: { inputTokens: 5, cacheReadTokens: 0, cacheCreationTokens: 0, outputTokens: 3, reasoningOutputTokens: 0, reportedTotalTokens: 8, allTokens: 8 } }),
+      record({ id: 'r3', cwd: '/Users/litianyu/.claude', modifiedPaths: [], tokenUsage: { inputTokens: 1, cacheReadTokens: 0, cacheCreationTokens: 0, outputTokens: 1, reasoningOutputTokens: 0, reportedTotalTokens: 2, allTokens: 2 } }),
+    ], projects, scanRoots)
+    expect(usage['va-lottery-fed']).toMatchObject({ allTokens: 16, events: 1, tools: { codex: 16 } })
+    expect(usage.iceberg).toMatchObject({ allTokens: 8, events: 1, tools: { 'claude-code': 8 } })
+    expect(usage['未归类']).toMatchObject({ allTokens: 2, events: 1 })
+    const corrected = collectProjectTokenUsage([
+      record({ id: 'r3', cwd: '/Users/litianyu/.claude', modifiedPaths: [], tokenUsage: { inputTokens: 1, cacheReadTokens: 0, cacheCreationTokens: 0, outputTokens: 1, reasoningOutputTokens: 0, reportedTotalTokens: 2, allTokens: 2 } }),
+    ], projects, scanRoots, { r3: 'iceberg' })
+    expect(corrected.iceberg?.allTokens).toBe(2)
+    expect(corrected['未归类']).toBeUndefined()
   })
 })

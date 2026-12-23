@@ -3,7 +3,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { describe, expect, test } from 'vitest'
 import type { AgentConfig } from './config'
-import { buildOkrBoard, loadOkr, parseOkrSection, setMilestoneDone } from './okr'
+import { buildOkrBoard, isWeekWithinQuarter, loadOkr, parseOkrSection, setMilestoneDone } from './okr'
 
 describe('parseOkrSection', () => {
   test('extracts KR-keyed progress lines from the OKR section only', () => {
@@ -61,11 +61,18 @@ describe('buildOkrBoard', () => {
       '# 周报\n## OKR 进展\n- **KR1.1**：完成场景 Skill。\n',
       'utf8',
     )
+    await writeFile(join(root, 'reports', 'weekly', '2026-06-15_2026-06-21.md'), '# 周报\n## OKR 进展\n- **KR1.1**：上季度进展。\n')
 
     const board = await buildOkrBoard(makeConfig(root))
     const kr = board!.objectives[0].keyResults[0]
     expect(kr.progress).toBe(50)
     expect(kr.notes).toEqual([{ week: '07-13~07-19', note: '完成场景 Skill。' }])
+  })
+
+  test('excludes cross-quarter weeks when daily KR attribution is unavailable', () => {
+    expect(isWeekWithinQuarter('2026-07-13', '2026-07-19', '2026Q3')).toBe(true)
+    expect(isWeekWithinQuarter('2026-06-29', '2026-07-05', '2026Q3')).toBe(false)
+    expect(isWeekWithinQuarter('2026-09-28', '2026-10-04', '2026Q3')).toBe(false)
   })
 
   test('setMilestoneDone flips a milestone and recomputes progress', async () => {

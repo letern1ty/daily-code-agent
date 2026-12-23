@@ -77,12 +77,16 @@ async function commitFiles(projectPath: string, hash: string): Promise<string[]>
 }
 
 async function collectUncommitted(project: ProjectInfo, date: string, config?: AgentConfig): Promise<WorkItem[]> {
-  const { stdout } = await git(project.path, ['diff', '--name-only'])
-  const allFiles = stdout
-    .split('\n')
-    .map((line) => line.trim())
-    .filter(Boolean)
-    .filter((file) => !isNoiseFile(file))
+  const [unstaged, staged, untracked] = await Promise.all([
+    git(project.path, ['diff', '--name-only']),
+    git(project.path, ['diff', '--cached', '--name-only']),
+    git(project.path, ['ls-files', '--others', '--exclude-standard']),
+  ])
+  const parseFiles = (stdout: string): string[] => stdout.split('\n').map((line) => line.trim()).filter(Boolean).filter((file) => !isNoiseFile(file))
+  const unstagedFiles = parseFiles(unstaged.stdout)
+  const stagedFiles = parseFiles(staged.stdout)
+  const untrackedFiles = parseFiles(untracked.stdout)
+  const allFiles = [...new Set([...unstagedFiles, ...stagedFiles, ...untrackedFiles])]
 
   if (!allFiles.length) {
     return []
@@ -97,9 +101,19 @@ async function collectUncommitted(project: ProjectInfo, date: string, config?: A
     return []
   }
 
-  const diff = await git(project.path, ['diff', '--unified=0', '--', ...files])
-  const module = moduleName(files, diff.stdout)
-  const diffSummary = summarizeDiffForEvidence(diff.stdout)
+  const unstagedToday = files.filter((file) => unstagedFiles.includes(file))
+  const stagedToday = files.filter((file) => stagedFiles.includes(file))
+  const untrackedToday = files.filter((file) => untrackedFiles.includes(file))
+  const [unstagedDiff, stagedDiff] = await Promise.all([
+    unstagedToday.length ? git(project.path, ['diff', '--unified=0', '--', ...unstagedToday]) : Promise.resolve({ stdout: '' }),
+    stagedToday.length ? git(project.path, ['diff', '--cached', '--unified=0', '--', ...stagedToday]) : Promise.resolve({ stdout: '' }),
+  ])
+  const module = moduleName(files, `${unstagedDiff.stdout}\n${stagedDiff.stdout}`)
+  const diffSummary = [
+    unstagedToday.length ? `未暂存：${summarizeDiffForEvidence(unstagedDiff.stdout)}` : '',
+    stagedToday.length ? `已暂存：${summarizeDiffForEvidence(stagedDiff.stdout)}` : '',
+    untrackedToday.length ? `新文件 ${untrackedToday.length} 个（仅记录路径，未读取内容）` : '',
+  ].filter(Boolean).join(' | ')
   const text = `未提交改动涉及 ${files.length} 个文件（${module}）`
   return [
     {

@@ -29,7 +29,7 @@ describe('projectStats', () => {
     // 投入天数降序
     expect(result.stats[0].project).toBe('va-lottery-fed')
     // 公司/个人各取活跃日期并集
-    expect(result.categoryDays).toEqual({ work: 2, personal: 2 })
+    expect(result.categoryDays).toEqual({ work: 2, personal: 2, unknown: 0 })
     // 工具桶伪项目（claude-code/codex/opencode）被排除，不产生「未分组」
     expect(result.stats.find((stat) => stat.project === 'claude-code')).toBeUndefined()
     expect(result.systemStats.find((stat) => stat.system === '未分组')).toBeUndefined()
@@ -47,13 +47,13 @@ describe('projectStats', () => {
     const result = await collectProjectStats(makeConfig(root), { from: '2026-07-01', to: '2026-07-31' })
     const markdown = renderProjectStatsMarkdown(result)
 
-    expect(markdown).toContain('# 项目投入统计（2026-07-01 ~ 2026-07-31）')
-    expect(markdown).toContain('| 项目 | 体系 | 投入天数 | 需求数 | 重点需求 | 活跃日期 |')
-    expect(markdown).toContain('| va-lottery-fed | 游戏与竞彩 | 2 | 2 | 足球前瞻页面优化 | 07-01、07-02 |')
-    expect(markdown).toContain('| daily-code-agent（个人） | AI工程 | 1 |')
+    expect(markdown).toContain('# 项目活跃统计（2026-07-01 ~ 2026-07-31）')
+    expect(markdown).toContain('| 项目 | 体系 | 项目活跃天数 | 会话归属 token | 需求数 | 重点需求 | 活跃日期 |')
+    expect(markdown).toContain('| va-lottery-fed | 游戏与竞彩 | 2 | 170 | 2 | 足球前瞻页面优化 | 07-01、07-02 |')
+    expect(markdown).toContain('| daily-code-agent（个人） | AI工程 | 1 | 30 |')
     // 体系小计：天数为成员项目活跃日期并集，公司/个人分开合计，个人体系带后缀
     expect(markdown).toContain('## 按体系')
-    expect(markdown).toContain('> 公司 2 天 ｜ 个人 2 天')
+    expect(markdown).toContain('> 公司 2 天 ｜ 个人 2 天 ｜ 未归类 0 天')
     expect(markdown).toContain('| 游戏与竞彩 | 2 | va-lottery-fed |')
     expect(markdown).toContain('| Colorbox | 1 | iceberg |')
     expect(markdown).toContain('| AI工程（个人） | 1 | daily-code-agent |')
@@ -69,12 +69,27 @@ describe('projectStats', () => {
     const root = await makeRunsFixture()
     const { path } = await writeProjectStats(makeConfig(root), monthRange('2026-07'), '2026-07')
     expect(path).toBe(join(root, 'reports', 'stats', '2026-07.md'))
-    expect(await readFile(path, 'utf8')).toContain('项目投入统计（2026-07-01 ~ 2026-07-31）')
+    expect(await readFile(path, 'utf8')).toContain('项目活跃统计（2026-07-01 ~ 2026-07-31）')
   })
 
   test('monthRange covers the full calendar month', () => {
     expect(monthRange('2026-07')).toEqual({ from: '2026-07-01', to: '2026-07-31' })
     expect(monthRange('2026-02')).toEqual({ from: '2026-02-01', to: '2026-02-28' })
+  })
+
+  test('keeps unknown token sessions outside company and personal totals', async () => {
+    const root = join(tmpdir(), `stats-unknown-${Date.now()}`)
+    const runDir = join(root, '.data', 'runs')
+    await mkdir(runDir, { recursive: true })
+    await writeFile(join(runDir, '2026-07-03.json'), JSON.stringify({
+      date: '2026-07-03', items: [], projectTokenUsage: {
+        '未归类': { allTokens: 100, reportedTotalTokens: 80, events: 1, tools: { codex: 100 } },
+      },
+    }))
+    const result = await collectProjectStats(makeConfig(root), { from: '2026-07-03', to: '2026-07-03' })
+    expect(result.categoryDays).toEqual({ work: 0, personal: 0, unknown: 1 })
+    expect(result.stats[0]).toMatchObject({ project: '未归类', category: 'unknown', tokenUsage: { allTokens: 100 } })
+    expect(renderProjectStatsMarkdown(result)).toContain('未归类会话活跃 1 天')
   })
 })
 
@@ -111,6 +126,10 @@ async function makeRunsFixture(): Promise<string> {
         // 工具桶伪项目不参与统计
         { project: 'claude-code', text: '', source: 'qa', confidence: 'low', requirement: '研发问答结论' },
       ],
+      projectTokenUsage: {
+        'va-lottery-fed': { allTokens: 120, reportedTotalTokens: 80, events: 2, tools: { codex: 120 } },
+        'daily-code-agent': { allTokens: 30, reportedTotalTokens: 20, events: 1, tools: { 'claude-code': 30 } },
+      },
     }),
     'utf8',
   )
@@ -125,6 +144,9 @@ async function makeRunsFixture(): Promise<string> {
         { project: 'va-lottery-fed', text: '', source: 'commit', confidence: 'medium', requirement: 'UI样式调整' },
         { project: 'hupu-kb', text: '', source: 'qa', confidence: 'medium', requirement: '知识库治理' },
       ],
+      projectTokenUsage: {
+        'va-lottery-fed': { allTokens: 50, reportedTotalTokens: 40, events: 1, tools: { codex: 50 } },
+      },
     }),
     'utf8',
   )

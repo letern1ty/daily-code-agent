@@ -1,12 +1,16 @@
-import { mkdir, readdir, readFile, unlink, writeFile } from 'node:fs/promises'
+import { mkdir, readdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { homedir } from 'node:os'
+import { createReadStream } from 'node:fs'
 import { join, relative } from 'node:path'
+import { createInterface } from 'node:readline'
 import { promisify } from 'node:util'
 import { addDays, format, subDays } from 'date-fns'
-import { DEFAULT_QA_RECORDS_RETENTION_DAYS, type AgentConfig } from './config'
+import type { AgentConfig } from './config'
+import { DEFAULT_QA_RECORDS_RETENTION_DAYS } from './configDefaults'
+import { collectCodexQaRecords, codexSourceIdentity } from './codexQaParser'
 import type { QaRecord, QaRecordsResult, QaRecordsSummary, QaTokenUsage, QaTool } from './types'
 
 const execFileAsync = promisify(execFile)
@@ -17,6 +21,7 @@ export interface RefreshQaRecordsOptions {
   codexRoot?: string
   claudeRoot?: string
   opencodeDbPath?: string
+  sourceIndexDirectory?: string
 }
 
 interface JsonRecord {
@@ -41,6 +46,7 @@ interface JsonRecord {
         reasoning_output_tokens?: number
         total_tokens?: number
       }
+      total_token_usage?: { total_tokens?: number }
     }
   }
   message?: {
@@ -74,13 +80,31 @@ export async function refreshQaRecords(
   const codexRoot = options.codexRoot ?? join(homedir(), '.codex')
   const claudeRoot = options.claudeRoot ?? join(homedir(), '.claude')
   const opencodeDbPath = options.opencodeDbPath ?? join(homedir(), '.local/share/opencode/opencode.db')
-  const [existing, codexRecords, claudeRecords, opencodeRecords] = await Promise.all([
+  const [existing, codexResult, claudeRecords, opencodeRecords] = await Promise.all([
     readQaRecordFile(config, date),
-    collectCodexQaRecords(codexRoot, date, window),
+    collectCodexQaRecords(codexRoot, date, window, classifyQaUsefulness, {
+      sourceIndexDirectory: options.sourceIndexDirectory ?? join(config.dataDir, 'knowledge-runtime', 'codex-source-index'),
+    }),
     collectClaudeQaRecords(claudeRoot, date, window),
     collectOpencodeQaRecords(opencodeDbPath, date, window),
   ])
-  const merged = mergeRecords([...existing.records, ...codexRecords, ...claudeRecords, ...opencodeRecords])
+  // 缓存可能来自旧版解析器或历史补跑；当天归档绝不能把 endedAt 不在本地自然日窗口内的记录带入。
+  const refreshed = [...codexResult.records, ...claudeRecords, ...opencodeRecords]
+  // 同一来源重新解析后，以最新快照替换旧快照。未完成任务的结束时间会变化，旧 ID 不能仅靠去重消除。
+  const refreshedSources = new Set(refreshed.map((record) => `${record.tool}\u0000${record.sourcePath}`))
+  for (const sourcePath of codexResult.scannedSourcePaths) {
+    refreshedSources.add(`codex\u0000${sourcePath}`)
+  }
+  const codexSourceIds = new Set(codexResult.scannedSourcePaths.map(codexSourceIdentity))
+  const retained = existing.records.filter((record) => {
+    if (record.tool === 'codex' && (
+      (record.nativeSessionId && codexResult.scannedSessionIds.includes(record.nativeSessionId)) ||
+      codexSourceIds.has(codexSourceIdentity(record.sourcePath))
+    )) return false
+    return !refreshedSources.has(`${record.tool}\u0000${record.sourcePath}`)
+  })
+  const merged = mergeRecords([...retained, ...refreshed])
+    .filter((record) => isInWindow(record.endedAt, window))
   await writeQaRecordFile(config, date, merged)
   return buildQaRecordsResult(date, merged)
 }
@@ -170,83 +194,6 @@ export function classifyQaUsefulness(
   }
 }
 
-async function collectCodexQaRecords(
-  codexRoot: string,
-  date: string,
-  window: { start: Date; end: Date },
-): Promise<QaRecord[]> {
-  const sessionRoot = join(codexRoot, 'sessions')
-  if (!existsSync(sessionRoot)) {
-    return []
-  }
-  const records: QaRecord[] = []
-  for (const sourcePath of await listFiles(sessionRoot, (path) => path.endsWith('.jsonl'))) {
-    const lines = await readJsonl(sourcePath)
-    let latestAssistant = ''
-    let latestAssistantAt = ''
-    let latestTokenUsage = emptyTokenUsage()
-    let latestTokenAt = ''
-    let sessionCwd: string | undefined
-    let modifiedPaths: string[] = []
-    const sessionModifiedPaths: string[] = []
-    const fileStartIndex = records.length
-    const sessionId = sourcePath.replace(codexRoot, '').replace(/^\/+/, '')
-
-    lines.forEach((line, index) => {
-      if (line.record.type === 'session_meta' && line.record.payload?.cwd) {
-        sessionCwd = line.record.payload.cwd
-      }
-      if (
-        line.record.type === 'event_msg' &&
-        line.record.payload?.type === 'patch_apply_end' &&
-        line.record.payload.success !== false
-      ) {
-        const changed = Object.keys(line.record.payload.changes ?? {})
-        modifiedPaths.push(...changed)
-        sessionModifiedPaths.push(...changed)
-      }
-      const assistantText = extractCodexAssistantText(line.record)
-      if (assistantText) {
-        latestAssistant = assistantText
-        latestAssistantAt = line.record.timestamp ?? latestAssistantAt
-      }
-      const tokenUsage = extractCodexTokenUsage(line.record)
-      if (tokenUsage) {
-        latestTokenUsage = tokenUsage
-        latestTokenAt = line.record.timestamp ?? latestTokenAt
-      }
-      if (line.record.type === 'event_msg' && line.record.payload?.type === 'task_complete') {
-        const endedAt = line.record.timestamp ?? latestTokenAt ?? latestAssistantAt
-        if (!isInWindow(endedAt, window) || (!latestAssistant && latestTokenUsage.allTokens <= 0)) {
-          return
-        }
-        const classification = classifyQaUsefulness('', latestAssistant, latestTokenUsage.allTokens)
-        records.push({
-          id: createRecordId('codex', sessionId, endedAt, `${sourcePath}:${index}`),
-          date,
-          tool: 'codex',
-          sessionId,
-          sourcePath,
-          cwd: sessionCwd,
-          modifiedPaths: dedupePaths(modifiedPaths),
-          startedAt: latestAssistantAt || latestTokenAt || endedAt,
-          endedAt,
-          userSummary: 'Codex 本地日志未可靠还原用户问题',
-          assistantSummary: summarizeText(latestAssistant || 'Codex 任务结束，但未读取到助手结论'),
-          ...classification,
-          tokenUsage: latestTokenUsage,
-          includedInReport: classification.usefulness === 'useful',
-        })
-        latestAssistant = ''
-        latestTokenUsage = emptyTokenUsage()
-        modifiedPaths = []
-      }
-    })
-    backfillSessionModifiedPaths(records, fileStartIndex, sessionModifiedPaths)
-  }
-  return records
-}
-
 async function collectClaudeQaRecords(
   claudeRoot: string,
   date: string,
@@ -301,8 +248,8 @@ async function collectClaudeQaRecords(
       current = undefined
     }
 
-    const lines = await readJsonl(sourcePath)
-    lines.forEach((line, index) => {
+    let index = 0
+    for await (const line of readJsonl(sourcePath)) {
       const record = line.record
       if (record.type === 'user') {
         flush()
@@ -317,7 +264,8 @@ async function collectClaudeQaRecords(
           cwd: record.cwd,
           modifiedPaths: [],
         }
-        return
+        index += 1
+        continue
       }
       if (record.type === 'assistant' && current) {
         const text = extractText(record.message?.content)
@@ -331,7 +279,8 @@ async function collectClaudeQaRecords(
         current.cwd ??= record.cwd
         addTokenUsage(current.tokenUsage, extractClaudeTokenUsage(record))
       }
-    })
+      index += 1
+    }
     flush()
     backfillSessionModifiedPaths(records, fileStartIndex, sessionModifiedPaths)
   }
@@ -362,7 +311,8 @@ async function collectOpencodeQaRecords(
   }
   const startMs = window.start.getTime()
   const endMs = window.end.getTime()
-  const sessionSql = `SELECT id, title, time_created, time_updated, directory, tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, tokens_cache_write FROM session WHERE time_created >= ${startMs} AND time_created < ${endMs}`
+  // 按最后活动时间归档：跨日持续会话应归入实际发生沟通/改动的当天，而不是创建当天。
+  const sessionSql = `SELECT id, title, time_created, time_updated, directory, tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, tokens_cache_write FROM session WHERE time_updated >= ${startMs} AND time_updated < ${endMs}`
   let sessionRows: Array<{
     id: string
     title: string
@@ -385,7 +335,7 @@ async function collectOpencodeQaRecords(
     return []
   }
 
-  const partSql = `SELECT p.session_id AS sid, json_extract(m.data, '$.role') AS role, json_extract(p.data, '$.text') AS text FROM part p JOIN message m ON p.message_id = m.id WHERE json_extract(p.data, '$.type') = 'text' AND p.session_id IN (SELECT id FROM session WHERE time_created >= ${startMs} AND time_created < ${endMs}) ORDER BY p.time_created`
+  const partSql = `SELECT p.session_id AS sid, json_extract(m.data, '$.role') AS role, json_extract(p.data, '$.text') AS text FROM part p JOIN message m ON p.message_id = m.id WHERE json_extract(p.data, '$.type') = 'text' AND p.session_id IN (SELECT id FROM session WHERE time_updated >= ${startMs} AND time_updated < ${endMs}) ORDER BY p.time_created`
   const partsBySession = new Map<string, { user: string[]; assistant: string[] }>()
   try {
     const partResult = await execFileAsync('sqlite3', [dbPath, '-json', partSql], { maxBuffer: 1024 * 1024 * 8 })
@@ -404,7 +354,7 @@ async function collectOpencodeQaRecords(
     // part 查询失败时仍保留 session 级记录
   }
 
-  const modifiedSql = `SELECT p.session_id AS sid, json_extract(p.data, '$.state.input.filePath') AS path FROM part p WHERE json_extract(p.data, '$.type') = 'tool' AND json_extract(p.data, '$.tool') IN ('edit', 'write', 'patch') AND p.session_id IN (SELECT id FROM session WHERE time_created >= ${startMs} AND time_created < ${endMs})`
+  const modifiedSql = `SELECT p.session_id AS sid, json_extract(p.data, '$.state.input.filePath') AS path FROM part p WHERE json_extract(p.data, '$.type') = 'tool' AND json_extract(p.data, '$.tool') IN ('edit', 'write', 'patch') AND p.session_id IN (SELECT id FROM session WHERE time_updated >= ${startMs} AND time_updated < ${endMs})`
   const modifiedBySession = new Map<string, string[]>()
   try {
     const modifiedResult = await execFileAsync('sqlite3', [dbPath, '-json', modifiedSql], { maxBuffer: 1024 * 1024 * 8 })
@@ -496,37 +446,6 @@ function dedupePaths(paths: string[]): string[] {
   return Array.from(new Set(paths.filter(Boolean))).slice(0, MAX_MODIFIED_PATHS)
 }
 
-function extractCodexAssistantText(record: JsonRecord): string {
-  if (record.type === 'response_item' && record.payload?.type === 'message' && record.payload.role === 'assistant') {
-    return extractText(record.payload.content)
-  }
-  if (record.type === 'event_msg' && record.payload?.type === 'agent_message') {
-    return extractText(record.payload.message ?? record.payload.text ?? record.payload.content)
-  }
-  return ''
-}
-
-function extractCodexTokenUsage(record: JsonRecord): QaTokenUsage | undefined {
-  if (record.type !== 'event_msg' || record.payload?.type !== 'token_count') {
-    return undefined
-  }
-  const usage = record.payload.info?.last_token_usage
-  if (!usage) {
-    return undefined
-  }
-  return {
-    inputTokens: usage.input_tokens ?? 0,
-    cacheReadTokens: usage.cached_input_tokens ?? 0,
-    cacheCreationTokens: 0,
-    outputTokens: usage.output_tokens ?? 0,
-    reasoningOutputTokens: usage.reasoning_output_tokens ?? 0,
-    reportedTotalTokens: usage.total_tokens ?? (usage.input_tokens ?? 0) + (usage.output_tokens ?? 0),
-    allTokens:
-      usage.total_tokens ??
-      (usage.input_tokens ?? 0) + (usage.cached_input_tokens ?? 0) + (usage.output_tokens ?? 0) + (usage.reasoning_output_tokens ?? 0),
-  }
-}
-
 function extractClaudeTokenUsage(record: JsonRecord): QaTokenUsage {
   const usage = record.message?.usage ?? record.usage
   if (!usage) {
@@ -603,16 +522,25 @@ function mergeRecords(records: QaRecord[]): QaRecord[] {
 async function readQaRecordFile(config: AgentConfig, date: string): Promise<{ records: QaRecord[] }> {
   try {
     const payload = JSON.parse(await readFile(getQaRecordPath(config, date), 'utf8')) as { records?: QaRecord[] }
-    return { records: payload.records ?? [] }
-  } catch {
-    return { records: [] }
+    if (!Array.isArray(payload.records)) throw new Error(`问答缓存格式无效：${getQaRecordPath(config, date)}`)
+    return { records: payload.records }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { records: [] }
+    // 损坏缓存不能被当成空缓存覆盖，保留原文件以便恢复。
+    throw error
   }
 }
 
 async function writeQaRecordFile(config: AgentConfig, date: string, records: QaRecord[]): Promise<void> {
   const path = getQaRecordPath(config, date)
   await mkdir(join(config.dataDir, 'qa-records'), { recursive: true })
-  await writeFile(path, JSON.stringify({ date, records }, null, 2), 'utf8')
+  const temporaryPath = `${path}.${process.pid}.${createHash('sha1').update(`${Date.now()}:${Math.random()}`).digest('hex').slice(0, 12)}.tmp`
+  try {
+    await writeFile(temporaryPath, JSON.stringify({ date, records }, null, 2), { encoding: 'utf8', mode: 0o600 })
+    await rename(temporaryPath, path)
+  } finally {
+    await unlink(temporaryPath).catch(() => undefined)
+  }
 }
 
 function getQaRecordPath(config: AgentConfig, date: string): string {
@@ -641,18 +569,28 @@ async function listFiles(root: string, predicate: (path: string) => boolean): Pr
   return result
 }
 
-async function readJsonl(path: string): Promise<Array<{ record: JsonRecord; raw: string }>> {
-  const content = await readFile(path, 'utf8')
-  return content
-    .split('\n')
-    .filter((line) => line.trim())
-    .flatMap((raw) => {
-      try {
-        return [{ record: JSON.parse(raw) as JsonRecord, raw }]
-      } catch {
-        return []
+async function* readJsonl(path: string): AsyncGenerator<{ record: JsonRecord; raw: string }> {
+  const stream = createReadStream(path, { encoding: 'utf8' })
+  const rl = createInterface({
+    input: stream,
+    crlfDelay: Infinity,
+  })
+  try {
+    for await (const rawLine of rl) {
+      const raw = rawLine.trim()
+      if (!raw) {
+        continue
       }
-    })
+      try {
+        yield { record: JSON.parse(raw) as JsonRecord, raw }
+      } catch {
+        continue
+      }
+    }
+  } finally {
+    rl.close()
+    stream.destroy()
+  }
 }
 
 function extractText(value: unknown): string {

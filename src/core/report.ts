@@ -1,4 +1,5 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { format, subDays } from 'date-fns'
@@ -8,13 +9,28 @@ import { discoverProjects } from './discoverProjects'
 import { collectGitWork } from './gitCollect'
 import { createProjectProfiles } from './profiles'
 import { refreshMonthlyProjectStats } from './projectStats'
-import { getQaRecords, pruneQaRecords, refreshQaRecords } from './qaRecords'
-import { listDailyReports } from './reportHistory'
+import { pruneQaRecords, refreshQaRecords } from './qaRecords'
+import { getDailyRunMetadata, listDailyReports, saveDailyRunEvidence, saveGeneratedDailyReport } from './reportHistory'
 import { hasDegradedBanner, renderDailyMarkdown } from './renderMarkdown'
+import { listManualWork, manualWorkItems } from './manualWork'
+import { saveDailyRunHealth } from './runHealth'
+import { readEffectiveOverrides } from './projectAttribution'
+import { loadItemStages } from './itemStages'
 import { collectSnapshotWork } from './snapshotCollect'
 import { isWeekend } from './schedule'
 import { summarizeWorkItems } from './summarize'
-import type { DailyTokenUsage, ProjectCategory, ProjectInfo, ReportTag, TokenUsage, WorkItem, XlsxCategoryTag } from './types'
+import type {
+  DailyTokenUsage,
+  ProjectCategory,
+  ProjectInfo,
+  ProjectTokenStat,
+  ProjectTokenUsage,
+  QaRecord,
+  ReportTag,
+  TokenUsage,
+  WorkItem,
+  XlsxCategoryTag,
+} from './types'
 import { extractXlsxTags } from './xlsxTags'
 
 export interface AgentRunResult {
@@ -24,15 +40,55 @@ export interface AgentRunResult {
   reportTags: ReportTag[]
   tokenUsage: DailyTokenUsage
   summaryTokenUsage: TokenUsage
+  projectTokenUsage: ProjectTokenUsage
   items: WorkItem[]
   markdown: string
   reportPath: string
   skipped?: { reason: string }
+  protected?: boolean
+  degraded?: boolean
+  warnings?: string[]
 }
 
 export async function runDailyReport(config: AgentConfig, date = format(new Date(), 'yyyy-MM-dd')): Promise<AgentRunResult> {
+  const startedAt = new Date().toISOString()
+  try {
+    const result = await executeDailyReport(config, date)
+    const partialReasons = [
+      ...(result.degraded ? ['模型汇总失败，已使用规则摘要'] : []),
+      ...(result.warnings ?? []),
+    ]
+    try {
+      await saveDailyRunHealth(config, {
+        date, startedAt, finishedAt: new Date().toISOString(),
+        status: result.skipped ? 'skipped' : partialReasons.length ? 'partial' : 'completed', itemCount: result.items.length,
+        protected: result.protected, reason: result.skipped?.reason ?? (partialReasons.join('；') || undefined),
+      })
+    } catch (healthError) {
+      console.warn('[daily-code-agent] saveDailyRunHealth failed:', healthError)
+    }
+    return result
+  } catch (error) {
+    try {
+      await saveDailyRunHealth(config, {
+        date, startedAt, finishedAt: new Date().toISOString(), status: 'failed', itemCount: 0,
+        reason: error instanceof Error ? error.message : '未知错误',
+      })
+    } catch (healthError) {
+      console.warn('[daily-code-agent] saveDailyRunHealth failed:', healthError)
+    }
+    throw error
+  }
+}
+
+async function executeDailyReport(config: AgentConfig, date: string): Promise<AgentRunResult> {
   const today = getTodayInTimezone(config.timezone)
-  if (date === today && isWeekend(date, config.timezone)) {
+  const manualEntries = await listManualWork(config, date)
+  const manualItems = manualWorkItems(manualEntries)
+  const previousManualItems = date === today && isWeekend(date, config.timezone) && !manualItems.length
+    ? (await getDailyRunMetadata(config, date)).rawItems?.some((item) => item.source === 'manual')
+    : false
+  if (date === today && isWeekend(date, config.timezone) && !manualItems.length && !previousManualItems) {
     const reportPath = join(config.reportDir, `${date}.md`)
     return {
       date,
@@ -41,6 +97,7 @@ export async function runDailyReport(config: AgentConfig, date = format(new Date
       reportTags: [],
       tokenUsage: { source: 'estimated', promptTokens: 0, completionTokens: 0, totalTokens: 0 },
       summaryTokenUsage: { source: 'estimated', promptTokens: 0, completionTokens: 0, totalTokens: 0 },
+      projectTokenUsage: {},
       items: [],
       markdown: '',
       reportPath,
@@ -61,25 +118,26 @@ export async function runDailyReport(config: AgentConfig, date = format(new Date
         ...(await collectSnapshotWork(project, config.dataDir, date)),
       ]),
     )
-  ).flat()
+  ).flat().map((item) => ({
+    ...item,
+    sourceId: createHash('sha256').update(JSON.stringify({ date, project: item.project, source: item.source, text: item.text, files: item.files, evidence: item.evidence })).digest('hex').slice(0, 20),
+  }))
   const scanRoots = config.scanRoot
     .split(',')
     .map((root) => root.trim())
     .filter(Boolean)
-  const qaRecords = await refreshQaRecords(config, date)
-  const qaItems = qaRecords.records
-    .filter((record) => record.includedInReport)
-    .flatMap((record) => {
-      const item = toQaWorkItem(record, allProjects, scanRoots)
-      return item ? [item] : []
-    })
-  // 配了 LLM key 时汇总失败会直接抛错：不写盘、进程非 0 退出，由午间/晚间 heal 自动补生成。
-  const { items, reportTags, tokenUsage: summaryTokenUsage } = await summarizeWorkItems(
-    [...rawItems, ...qaItems],
-    tags,
-    config,
-    profiledProjects,
-  )
+  // QA 记录不再作为日报事项来源；仅复用本地会话解析结果做项目 token 归属，避免把对话内容混进日报。
+  const tokenRecords = await refreshQaRecords(config, date)
+  const attributionOverrides = await readEffectiveOverrides(config, date, tokenRecords.records, new Set(allProjects.map((project) => project.name)))
+  const allItems = rawItems
+  const projectTokenUsage = collectProjectTokenUsage(tokenRecords.records, allProjects, scanRoots, attributionOverrides)
+  const summaryResult = await summarizeDailyItems(config, allItems, tags, profiledProjects)
+  const { items: summarizedItems, reportTags, tokenUsage: summaryTokenUsage, degraded } = summaryResult
+  const itemStages = await loadItemStages(config, date)
+  const items = [...summarizedItems, ...manualItems].map((item) => {
+    const id = createHash('sha256').update(JSON.stringify({ date, project: item.project, requirement: item.requirement, sourceIds: [...(item.sourceIds ?? [])].sort() })).digest('hex').slice(0, 20)
+    return { ...item, id, ...(itemStages[id] ? { deliveryStage: itemStages[id] } : {}) }
+  })
   const tokenUsage = await collectCodingToolTokenUsage(date, {
     timezone: config.timezone,
     summaryTokenUsage,
@@ -88,7 +146,8 @@ export async function runDailyReport(config: AgentConfig, date = format(new Date
   await mkdir(join(config.dataDir, 'runs'), { recursive: true })
   const reportPath = join(config.reportDir, `${date}.md`)
   const existingMarkdown = await readExistingReport(reportPath)
-  if (date !== format(new Date(), 'yyyy-MM-dd') && !items.length && hasReportItems(existingMarkdown)) {
+  const previousRunItems = date !== format(new Date(), 'yyyy-MM-dd') && !items.length ? (await getDailyRunMetadata(config, date)).rawItems ?? [] : []
+  if (date !== format(new Date(), 'yyyy-MM-dd') && !items.length && hasReportItems(existingMarkdown) && !previousRunItems.some((item) => item.source === 'manual')) {
     const existingRun = await readRunMetadata(config, date)
     return {
       date,
@@ -97,6 +156,7 @@ export async function runDailyReport(config: AgentConfig, date = format(new Date
       reportTags: existingRun.reportTags,
       tokenUsage: existingRun.tokenUsage ?? tokenUsage,
       summaryTokenUsage: existingRun.summaryTokenUsage ?? summaryTokenUsage,
+      projectTokenUsage: existingRun.projectTokenUsage ?? projectTokenUsage,
       items,
       markdown: existingMarkdown,
       reportPath,
@@ -105,34 +165,82 @@ export async function runDailyReport(config: AgentConfig, date = format(new Date
 
   // 分类映射基于未过滤全集 + 知识库虚拟项目，被排除采集的项目（daily-code-agent）也能正确标「（个人）」。
   const projectCategories: Record<string, ProjectCategory> = {
+    ...Object.fromEntries(manualEntries.map((entry) => [entry.project, entry.category])),
     ...Object.fromEntries(allProjects.map((project) => [project.name, project.category])),
     [KB_PROJECT_NAME]: 'personal',
   }
   const markdown = renderDailyMarkdown({ date, tags: reportTags, items, projectCategories })
-  await writeFile(reportPath, markdown, 'utf8')
-  await writeFile(
-    join(config.dataDir, 'runs', `${date}.json`),
-    JSON.stringify(
-      { date, projects: profiledProjects, projectCategories, tags, reportTags, tokenUsage, summaryTokenUsage, rawItems, items },
-      null,
-      2,
-    ),
-    'utf8',
-  )
+  const finalMarkdown = degraded ? `${buildDegradedBanner()}\n\n${markdown}` : markdown
+  const saved = await saveGeneratedDailyReport(config, date, finalMarkdown)
+  const warnings: string[] = []
+  const runData = {
+        date,
+        reportMarkdownSha256: createHash('sha256').update(finalMarkdown).digest('hex'),
+        projects: profiledProjects,
+        projectCategories,
+        tags,
+        reportTags,
+        tokenUsage,
+        summaryTokenUsage,
+        projectTokenUsage,
+        rawItems: [...rawItems, ...manualItems],
+        items,
+      }
+  await saveDailyRunEvidence(config, date, saved, runData)
   // 日报落盘后顺带刷新当月项目投入统计，统计失败不影响日报本身。
   try {
     await refreshMonthlyProjectStats(config, date)
   } catch (error) {
     console.warn('[daily-code-agent] refreshMonthlyProjectStats failed:', error instanceof Error ? error.message : error)
+    warnings.push('月度项目统计刷新失败，可稍后重试统计刷新')
   }
-  // 日报成功后清理超过保留期的 qa-records 缓存，清理失败同样不影响日报本身。
+  // QA 不再展示或写入日报，但其短期缓存仍用于项目 token 归属，按保留期清理。
   try {
     await pruneQaRecords(config, date)
   } catch (error) {
     console.warn('[daily-code-agent] pruneQaRecords failed:', error instanceof Error ? error.message : error)
   }
+  return {
+    date,
+    projects: profiledProjects,
+    tags,
+    reportTags,
+    tokenUsage,
+    summaryTokenUsage,
+    projectTokenUsage,
+    items,
+    markdown: saved.markdown,
+    reportPath,
+    protected: saved.protected,
+    degraded,
+    warnings,
+  }
+}
 
-  return { date, projects: profiledProjects, tags, reportTags, tokenUsage, summaryTokenUsage, items, markdown, reportPath }
+async function summarizeDailyItems(
+  config: AgentConfig,
+  items: WorkItem[],
+  tags: XlsxCategoryTag[],
+  projects: ProjectInfo[],
+): Promise<{
+  items: WorkItem[]
+  reportTags: ReportTag[]
+  tokenUsage: TokenUsage
+  degraded: boolean
+}> {
+  try {
+    const result = await summarizeWorkItems(items, tags, config, projects)
+    return { ...result, degraded: false }
+  } catch (error) {
+    console.warn('[daily-code-agent] summarizeWorkItems failed, using fallback summary:', error instanceof Error ? error.message : error)
+    const fallbackConfig: AgentConfig = { ...config, llmApiKey: undefined }
+    const result = await summarizeWorkItems(items, tags, fallbackConfig, projects)
+    return { ...result, degraded: true }
+  }
+}
+
+function buildDegradedBanner(): string {
+  return '> ⚠️ 本次为规则兜底（LLM 汇总未生效），进度可能为原始采集文本。'
 }
 
 async function readExistingReport(path: string): Promise<string> {
@@ -186,27 +294,55 @@ export async function healDegradedReports(
 async function readRunMetadata(
   config: AgentConfig,
   date: string,
-): Promise<{ reportTags: ReportTag[]; tokenUsage?: DailyTokenUsage; summaryTokenUsage?: TokenUsage }> {
+): Promise<{
+  reportTags: ReportTag[]
+  tokenUsage?: DailyTokenUsage
+  summaryTokenUsage?: TokenUsage
+  projectTokenUsage?: ProjectTokenUsage
+}> {
   try {
     const run = JSON.parse(await readFile(join(config.dataDir, 'runs', `${date}.json`), 'utf8')) as {
       reportTags?: ReportTag[]
       tokenUsage?: DailyTokenUsage
       summaryTokenUsage?: TokenUsage
+      projectTokenUsage?: ProjectTokenUsage
     }
     return {
       reportTags: run.reportTags ?? [],
       tokenUsage: run.tokenUsage,
       summaryTokenUsage: run.summaryTokenUsage,
+      projectTokenUsage: run.projectTokenUsage,
     }
   } catch {
     return { reportTags: [] }
   }
 }
 
+/** 将会话 token 按“实际修改路径优先、cwd 兜底”的项目归属聚合。 */
+export function collectProjectTokenUsage(
+  records: QaRecord[],
+  projects: ProjectInfo[],
+  scanRoots: string[] = [],
+  overrides: Record<string, string> = {},
+): ProjectTokenUsage {
+  const result: ProjectTokenUsage = {}
+  for (const record of records) {
+    const project = overrides[record.id] ?? resolveQaProject(record, projects, scanRoots) ?? '未归类'
+    const target: ProjectTokenStat =
+      result[project] ?? { allTokens: 0, reportedTotalTokens: 0, events: 0, tools: {} }
+    target.allTokens += record.tokenUsage.allTokens
+    target.reportedTotalTokens += record.tokenUsage.reportedTotalTokens
+    target.events += 1
+    target.tools[record.tool] = (target.tools[record.tool] ?? 0) + record.tokenUsage.allTokens
+    result[project] = target
+  }
+  return result
+}
+
 export async function updateDailyCodingTokenUsage(
   config: AgentConfig,
   date = getTodayInTimezone(config.timezone),
-): Promise<{ date: string; tokenUsage: DailyTokenUsage }> {
+): Promise<{ date: string; tokenUsage: DailyTokenUsage; projectTokenUsage: ProjectTokenUsage }> {
   await mkdir(join(config.dataDir, 'runs'), { recursive: true })
   const runPath = join(config.dataDir, 'runs', `${date}.json`)
   const existing = await readRunJson(runPath)
@@ -214,8 +350,14 @@ export async function updateDailyCodingTokenUsage(
     timezone: config.timezone,
     summaryTokenUsage: existing.summaryTokenUsage,
   })
-  await writeFile(runPath, JSON.stringify({ ...existing, date, tokenUsage }, null, 2), 'utf8')
-  return { date, tokenUsage }
+  const allProjects = await discoverProjects(config.scanRoot)
+  const scanRoots = config.scanRoot.split(',').map((root) => root.trim()).filter(Boolean)
+  const tokenRecords = await refreshQaRecords(config, date)
+  const attributionOverrides = await readEffectiveOverrides(config, date, tokenRecords.records, new Set(allProjects.map((project) => project.name)))
+  const projectTokenUsage = collectProjectTokenUsage(tokenRecords.records, allProjects, scanRoots, attributionOverrides)
+  await writeFile(runPath, JSON.stringify({ ...existing, date, tokenUsage, projectTokenUsage }, null, 2), 'utf8')
+  await refreshMonthlyProjectStats(config, date)
+  return { date, tokenUsage, projectTokenUsage }
 }
 
 async function readRunJson(path: string): Promise<Record<string, unknown> & { summaryTokenUsage?: TokenUsage }> {
@@ -270,27 +412,6 @@ export async function readLatestReportTags(config: AgentConfig): Promise<ReportT
 }
 
 export { listDailyReports }
-
-function toQaWorkItem(
-  record: Awaited<ReturnType<typeof getQaRecords>>['records'][number],
-  projects: ProjectInfo[],
-  scanRoots: string[],
-): WorkItem | null {
-  const progress = sanitizeQaProgress(record.assistantSummary)
-  if (!progress) {
-    return null
-  }
-  return {
-    project: resolveQaProject(record, projects, scanRoots) ?? record.tool,
-    text: progress,
-    source: 'qa',
-    confidence: record.usefulness === 'useful' ? 'medium' : 'low',
-    module: '问答记录',
-    requirement: inferQaRequirement(progress),
-    progress,
-    evidence: record.evidence,
-  }
-}
 
 // 会话可能开在扫描根目录本身（~/code）或项目无关目录（~ / ~/.claude 等），这类 cwd 不能当项目名。
 const QA_PROJECT_BASENAME_BLOCKLIST = new Set(['code', 'personal', 'litianyu', 'documents', 'desktop', 'downloads'])
@@ -409,52 +530,4 @@ function resolveProjectFromCwd(cwd: string | undefined, projects: ProjectInfo[])
     return undefined
   }
   return base
-}
-
-const QA_CONVERSATIONAL_PREFIX =
-  /^(我|你|咱|这|那|刚才|之前|现在|今天|收到|好的|嗯|是的|对[，,。]|谢谢|ok|行$|可以|请|帮|能不能|要不要|是不是|已按你的要求|我认真|我觉得|我认为|我看了|我看下|我这边|我刚才|你回的|你说的|你提的|你给的|也就是说|先跑)/
-
-const QA_CONCLUSION_PATTERN =
-  /(完成|修复|确定|决定|接入|优化|新增|改为|调整|验证|定位|补充|更新|抽取|合并|回退|实现|支持|限制|配置|声明|匹配|导入|落地|推进|补齐|提升|完善|去掉|移除|修正|对齐|拆分|清理)/
-
-function sanitizeQaProgress(summary: string): string {
-  const cleaned = summary
-    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
-    .replace(/```[\s\S]*?```/g, '')
-    .replace(/`([^`]+)`/g, '$1')
-    .replace(/^#{1,6}\s+/gm, '')
-    .replace(/\*\*([^*]+)\*\*/g, '$1')
-    .replace(/\|[-\s|]+\|/g, ' ')
-    .replace(/\|/g, ' ')
-    .replace(/^[-*]\s+/gm, '')
-    .replace(/\s+/g, ' ')
-    .trim()
-  const sentences = cleaned
-    .split(/[。；;！？!?\n]/)
-    .map((part) => part.trim())
-    .filter(Boolean)
-  const conclusions = sentences.filter(
-    (sentence) => !QA_CONVERSATIONAL_PREFIX.test(sentence) && QA_CONCLUSION_PATTERN.test(sentence),
-  )
-  const picked = conclusions.length ? conclusions : sentences.filter((sentence) => !QA_CONVERSATIONAL_PREFIX.test(sentence))
-  if (!picked.length) {
-    return ''
-  }
-  return picked.join('，')
-}
-
-function inferQaRequirement(summary: string): string {
-  if (/token|问答|记录|日报/.test(summary)) {
-    return '问答记录补全'
-  }
-  if (/知识库|Chroma|记忆/.test(summary)) {
-    return '知识库维护'
-  }
-  if (/接口|API|GET|POST/.test(summary)) {
-    return '接口信息补充'
-  }
-  if (/测试|构建|lint|build/.test(summary)) {
-    return '工程验证补充'
-  }
-  return '研发问答结论'
 }

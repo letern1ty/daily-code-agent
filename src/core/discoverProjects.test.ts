@@ -30,6 +30,16 @@ describe('discoverProjects', () => {
     expect(projects.map((project) => project.name)).toEqual(['real-app'])
   })
 
+  test('skips missing roots instead of failing and expands ~', async () => {
+    const base = join(tmpdir(), `daily-code-agent-missing-${Date.now()}`)
+    const workRoot = join(base, 'code')
+    await mkdir(join(workRoot, 'demo'), { recursive: true })
+    const projects = await discoverProjects(`${join(base, 'does-not-exist')},${workRoot}`)
+    expect(projects.map((project) => project.name)).toEqual(['demo'])
+    const empty = await discoverProjects(join(base, 'nope'))
+    expect(empty).toEqual([])
+  })
+
   test('supports comma-separated roots and categorizes by root name', async () => {
     const base = join(tmpdir(), `daily-code-agent-roots-${Date.now()}`)
     const workRoot = join(base, 'code')

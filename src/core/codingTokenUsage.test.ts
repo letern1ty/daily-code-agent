@@ -27,6 +27,18 @@ describe('collectCodingToolTokenUsage', () => {
                 reasoning_output_tokens: 3,
                 total_tokens: 110,
               },
+              total_token_usage: { total_tokens: 110 },
+            },
+          },
+        }),
+        JSON.stringify({
+          type: 'event_msg',
+          timestamp: '2026-06-11T02:00:01.000Z',
+          payload: {
+            type: 'token_count',
+            info: {
+              last_token_usage: { input_tokens: 100, cached_input_tokens: 40, output_tokens: 10, total_tokens: 110 },
+              total_token_usage: { total_tokens: 110 },
             },
           },
         }),
@@ -35,7 +47,10 @@ describe('collectCodingToolTokenUsage', () => {
           timestamp: '2026-06-11T17:00:00.000Z',
           payload: {
             type: 'token_count',
-            info: { last_token_usage: { input_tokens: 999, output_tokens: 1, total_tokens: 1000 } },
+            info: {
+              last_token_usage: { input_tokens: 999, output_tokens: 1, total_tokens: 1000 },
+              total_token_usage: { total_tokens: 1110 },
+            },
           },
         }),
       ].join('\n'),

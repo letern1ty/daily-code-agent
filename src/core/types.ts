@@ -1,4 +1,4 @@
-export type ChangeSource = 'commit' | 'uncommitted_diff' | 'snapshot_diff' | 'qa'
+export type ChangeSource = 'commit' | 'uncommitted_diff' | 'snapshot_diff' | 'qa' | 'manual'
 
 export type Confidence = 'high' | 'medium' | 'low'
 
@@ -6,6 +6,8 @@ export type ProjectKind = 'git' | 'folder'
 
 /** work=公司项目（~/code），personal=个人项目（~/personal），按扫描根目录判定。 */
 export type ProjectCategory = 'work' | 'personal'
+/** 统计归属可保留未判定状态，避免将未知会话误记为公司投入。 */
+export type StatsCategory = ProjectCategory | 'unknown'
 
 export interface ProjectInfo {
   name: string
@@ -17,6 +19,11 @@ export interface ProjectInfo {
 }
 
 export interface WorkItem {
+  id?: string
+  sourceId?: string
+  sourceIds?: string[]
+  sourceLinkMethod?: 'direct' | 'model' | 'unlinked'
+  deliveryStage?: 'in_progress' | 'implemented' | 'verified' | 'released'
   project: string
   text: string
   source: ChangeSource
@@ -29,6 +36,29 @@ export interface WorkItem {
   importance?: 'high' | 'normal'
   files?: string[]
   evidence?: string[]
+}
+
+export interface ManualWorkEntry {
+  id: string
+  date: string
+  project: string
+  category: ProjectCategory
+  requirement: string
+  progress: string
+  produced?: string
+  referenceUrl?: string
+  importance: 'high' | 'normal'
+  createdAt: string
+}
+
+export interface DailyRunHealth {
+  date: string
+  startedAt: string
+  finishedAt: string
+  status: 'completed' | 'partial' | 'skipped' | 'failed'
+  itemCount: number
+  protected?: boolean
+  reason?: string
 }
 
 export interface XlsxCategoryTag {
@@ -85,6 +115,17 @@ export interface CodingTokenUsage {
   summaryTokenUsage?: TokenUsage
 }
 
+/** 按真实项目归属聚合的 coding tool token。来源为当天 QA/会话记录，未知归属进入「未归类」。 */
+export interface ProjectTokenStat {
+  allTokens: number
+  reportedTotalTokens: number
+  events: number
+  /** 工具名 -> allTokens，便于详情页解释来源。 */
+  tools: Record<string, number>
+}
+
+export type ProjectTokenUsage = Record<string, ProjectTokenStat>
+
 export type DailyTokenUsage = TokenUsage | CodingTokenUsage
 
 export interface DailyReport {
@@ -99,11 +140,30 @@ export interface DailyReport {
 // ---------------------------------------------------------------------------
 // 以下是 server 接口与前端（App.tsx）共享的 DTO 类型。
 // 本文件必须保持浏览器安全：只放纯类型，不 import 任何 node 模块。
-// 各 core 模块（kbDashboard / qaRecords / agentDiscovery / chatAgent 等）
+// 各 core 模块（kbDashboard / qaRecords / agentDiscovery 等）
 // 从这里 import 并 re-export，前端统一从 ./core/types 引用。
 // ---------------------------------------------------------------------------
 
 export type ReportStatus = 'pending' | 'confirmed' | 'rewrite'
+
+export interface ReportRevision {
+  version: number
+  markdown: string
+  status: ReportStatus
+  source: 'generated' | 'manual' | 'status' | 'candidate' | 'imported'
+  updatedAt: string
+}
+
+export interface ReportRevisionState {
+  date: string
+  version: number
+  status: ReportStatus
+  /** 最近一次自动生成的正文；与当前正文分开保存。 */
+  generatedMarkdown?: string
+  /** 人工内容受保护时，新生成的待审候选。 */
+  candidateMarkdown?: string
+  history: ReportRevision[]
+}
 
 export interface DailyReportRecord {
   date: string
@@ -111,11 +171,18 @@ export interface DailyReportRecord {
   reportTags: ReportTag[]
   tokenUsage?: DailyTokenUsage
   summaryTokenUsage?: TokenUsage
+  projectTokenUsage?: ProjectTokenUsage
+  projectCategories?: Record<string, ProjectCategory>
+  status?: ReportStatus
+  version?: number
+  candidateMarkdown?: string
 }
 
 /** data/runs/<date>.json 的内容，由 runDailyReport 写入；旧文件可能只有部分字段。 */
 export interface ReportRunMetadata {
   date?: string
+  /** 生成该运行记录时所对应的日报正文哈希，用于采用候选稿前校验。 */
+  reportMarkdownSha256?: string
   projects?: ProjectInfo[]
   /** 项目名→公司/个人分类，含被排除采集的项目与知识库虚拟项目；旧文件缺失时退回 projects 字段推导。 */
   projectCategories?: Record<string, ProjectCategory>
@@ -123,6 +190,7 @@ export interface ReportRunMetadata {
   reportTags?: ReportTag[]
   tokenUsage?: DailyTokenUsage
   summaryTokenUsage?: TokenUsage
+  projectTokenUsage?: ProjectTokenUsage
   rawItems?: WorkItem[]
   items?: WorkItem[]
 }
@@ -131,7 +199,7 @@ export interface ReportRunMetadata {
 export interface WeeklySystemStat {
   system: string
   days: number
-  category: ProjectCategory
+  category: StatsCategory
 }
 
 /** 季度 OKR（.data/okr.json，本地数据不入库）。 */
@@ -205,7 +273,10 @@ export interface WeeklyReportRecord {
   /** 按体系投入天数（降序），供前端图表使用。 */
   systemStats: WeeklySystemStat[]
   /** 公司/个人投入天数（活跃日期并集）。 */
-  categoryDays: Record<ProjectCategory, number>
+  categoryDays: Record<StatsCategory, number>
+  status?: ReportStatus
+  version?: number
+  candidateMarkdown?: string
 }
 
 export type QaTool = 'codex' | 'claude-code' | 'opencode'
@@ -226,6 +297,14 @@ export interface QaRecord {
   date: string
   tool: QaTool
   sessionId: string
+  nativeSessionId?: string
+  turnId?: string
+  parentSessionId?: string
+  sourceKind?: 'user' | 'subagent'
+  taskState?: 'completed' | 'in_progress' | 'interrupted'
+  userTextStatus?: 'captured' | 'missing'
+  parserVersion?: number
+  sourceLine?: number
   sourcePath: string
   /** 会话工作目录（Claude 记录顶层 cwd / codex session_meta.cwd / opencode session.directory），仅在会话没有实际修改文件时作归属兜底。 */
   cwd?: string
@@ -272,6 +351,9 @@ export interface StatusResponse {
     reportTime: string
     reportDir: string
     llmEnabled: boolean
+    llmBaseUrl?: string
+    llmModel?: string
+    excludedProjects: string[]
   }
   projects: ProjectInfo[]
   /** 项目名 → 业务体系（来自 hupu-kb 的 project-aliases.json），卡片体系标签用。 */
@@ -283,29 +365,6 @@ export interface StatusResponse {
   latestReport: string
   reports: DailyReportRecord[]
   qaRecordsSummary?: QaRecordsSummary
-}
-
-export interface ChatSource {
-  type: 'report' | 'knowledge' | 'project' | 'action'
-  title: string
-  detail: string
-}
-
-export interface ChatMessage {
-  role: 'user' | 'assistant'
-  content: string
-}
-
-/** POST /api/chat 的响应体。 */
-export interface ChatAgentResult {
-  message: string
-  sources: ChatSource[]
-  action?: {
-    type: 'regenerate_report' | 'append_report' | 'set_report_status'
-    date?: string
-    status?: ReportStatus
-  }
-  report?: DailyReportRecord
 }
 
 export type KbSeverity = 'high' | 'medium' | 'low'

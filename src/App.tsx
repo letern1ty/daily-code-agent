@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import Masonry from 'react-masonry-css'
 import ReactMarkdown from 'react-markdown'
+import { addDays, format } from 'date-fns'
 import {
   AlertCircle,
   BookOpen,
@@ -23,8 +24,6 @@ import {
   RefreshCw,
   Save,
   Search,
-  Send,
-  ScanLine,
   Tags,
   X,
 } from 'lucide-react'
@@ -32,12 +31,13 @@ import { describeActionResult, type ActionKey, type ActionResultView } from './c
 import { hasDegradedBanner } from './core/renderMarkdown'
 import { splitMarkdownDate } from './core/markdownDisplay'
 import { describeTokenUsage } from './core/tokenUsage'
+import { buildVerifiedShareDraft } from './core/shareText'
 import type {
   AgentDiscoveryDashboard,
   AgentDiscoveryItem,
-  ChatAgentResult,
-  ChatSource,
   DailyReportRecord,
+  DailyRunHealth,
+  ManualWorkEntry,
   DailyTokenUsage,
   DiscoveryAction,
   DiscoveryKind,
@@ -49,18 +49,23 @@ import type {
   KbRecordSummary,
   ProjectCategory,
   ProjectInfo,
-  QaRecordsSummary,
-  QaTool,
   ReportRunMetadata,
+  ReportRevisionState,
   ReportStatus,
+  StatsCategory,
   StatusResponse,
   OkrData,
   OkrBoard,
   WeeklyReportRecord,
 } from './core/types'
 import './App.css'
+import { AgentLearning } from './features/agent-learning/AgentLearning'
+import { FileGovernanceView } from './features/knowledge/FileGovernanceView'
+import { knowledgeListExcerpt } from './core/knowledgeCaptureExcerpt'
+import { KnowledgeCurrentView } from './features/knowledge/KnowledgeCurrentView'
 
-type ActiveTab = 'reports' | 'weekly' | 'okr' | 'agent' | 'discoveries' | 'knowledge' | 'settings'
+type ActiveTab = 'reports' | 'weekly' | 'okr' | 'discoveries' | 'knowledge' | 'settings' | 'learning'
+type KnowledgeTab = 'files' | 'current' | 'overview' | 'browse' | 'governance'
 
 type DiscoveryCapability = 'all' | 'tools' | 'workflow' | 'memory' | 'evals' | 'guardrails' | 'coding' | 'product'
 
@@ -70,6 +75,10 @@ type DiscoveryPool = 'auto' | 'curated' | 'all'
 /** 日报/项目展示范围：全部、公司（work）、个人（personal）。 */
 type ProjectScope = 'all' | ProjectCategory
 
+type RecoveryPreview = { from: string; to: string; modelEnabled: boolean; recoverable: string[]; unavailable: string[] }
+type RecoveryResult = { date: string; status: 'recovered' | 'candidate' | 'failed' | 'skipped'; reason?: string }
+type RecoveryJob = { id: string; status: 'running' | 'completed' | 'failed'; preview: RecoveryPreview; results: RecoveryResult[]; error?: string }
+
 const PROJECT_SCOPE_LABELS: Record<ProjectScope, string> = { all: '全部', work: '公司', personal: '个人' }
 
 /** QA 归属兜不到真实项目时的工具名桶；这类条目信息量低，不在日报卡片上展示。 */
@@ -77,7 +86,7 @@ const TOOL_FALLBACK_PROJECTS = new Set(['claude-code', 'codex', 'opencode'])
 
 /** busy 动作运行时展示的过程说明，管理长任务预期（生成日报要跑全量采集 + 两次模型调用）。 */
 const ACTION_RUNNING_HINTS: Record<string, string> = {
-  report: '正在采集全量代码改动与问答记录，并调用模型汇总——全天数据通常需要 2~5 分钟，请勿重复点击',
+  report: '正在采集全量代码改动并调用模型汇总——全天数据通常需要 1~3 分钟，请勿重复点击',
   current: '正在重新采集今日改动快照并刷新当前任务',
   tokens: '正在统计各 coding 工具今日的 token 消耗',
 }
@@ -88,6 +97,10 @@ function formatElapsed(ms: number): string {
     return `${seconds}s`
   }
   return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`
+}
+
+function actionClock(): number {
+  return performance.now()
 }
 
 /** 老日报存在「codex、claude-code」这种合并组，各段全是工具名时同样视为工具桶。 */
@@ -126,8 +139,10 @@ interface ReportDisplayItem {
 /** 日卡片内的项目分组：项目名作分组标题，需求条目挂在项目下（先看项目，再看做了什么）。 */
 interface ReportProjectGroup {
   project: string
-  category: ProjectCategory
+  category: StatsCategory
   items: ReportDisplayItem[]
+  tokenCount: number
+  tokenProjects: Set<string>
 }
 
 interface ReportCardView {
@@ -136,14 +151,62 @@ interface ReportCardView {
   totalItems: number
 }
 
-interface AgentChatMessage {
-  id: string
-  role: 'user' | 'assistant'
-  content: string
-  sources?: ChatSource[]
+interface MonthlyProjectTokenResponse {
+  month: string
+  projectTokens: Array<{ project: string; tokens: number }>
 }
 
-const QUICK_QUESTIONS = ['昨天我做了什么', '16号 MasterGo 做了什么', '新闻热度配置', '把昨天标记已确认']
+interface CalendarDaySummary {
+  date: string
+  hasReport: boolean
+  isMatched: boolean
+  itemCount: number
+  tokenCount: number
+  tokenLabel: string
+}
+
+interface CalendarCell {
+  key: string
+  days: CalendarDaySummary[]
+  isWeekend: boolean
+}
+
+/** 将月份日期按周一至周五 + 周末合并为 6 列，保留月初/月末占位以维持星期对齐。 */
+function buildCalendarCells(days: CalendarDaySummary[]): CalendarCell[][] {
+  if (!days.length) {
+    return []
+  }
+  const firstDate = new Date(`${days[0].date}T00:00:00`)
+  const leadingDays = (firstDate.getDay() + 6) % 7
+  const weekCount = Math.ceil((leadingDays + days.length) / 7)
+  const weeks: CalendarCell[][] = []
+
+  for (let week = 0; week < weekCount; week += 1) {
+    const cells: CalendarCell[] = []
+    for (let column = 0; column < 6; column += 1) {
+      if (column === 5) {
+        const weekendDays = [5, 6]
+          .map((weekday) => days[week * 7 + weekday - leadingDays])
+          .filter((day): day is CalendarDaySummary => Boolean(day))
+        cells.push({
+          key: `${days[0].date.slice(0, 7)}-weekend-${week}`,
+          days: weekendDays,
+          isWeekend: true,
+        })
+        continue
+      }
+
+      const day = days[week * 7 + column - leadingDays]
+      cells.push({
+        key: day?.date ?? `${days[0].date.slice(0, 7)}-empty-${week}-${column}`,
+        days: day ? [day] : [],
+        isWeekend: false,
+      })
+    }
+    weeks.push(cells)
+  }
+  return weeks
+}
 
 function App() {
   const [status, setStatus] = useState<StatusResponse | null>(null)
@@ -157,35 +220,137 @@ function App() {
   const [selectedDiscovery, setSelectedDiscovery] = useState<AgentDiscoveryItem | null>(null)
   const [discoveryDraft, setDiscoveryDraft] = useState<DiscoverySkillDraft | null>(null)
   const [busy, setBusy] = useState<string | null>(null)
+  const [llmForm, setLlmForm] = useState<{ apiKey?: string; baseUrl?: string; model?: string }>({})
   /** busy 动作的起始时间戳，驱动按钮上的实时耗时显示。 */
   const [busyStartedAt, setBusyStartedAt] = useState<number | null>(null)
   const [busyElapsed, setBusyElapsed] = useState(0)
   const [toast, setToast] = useState<{ kind: 'success' | 'error'; text: string } | null>(null)
   const [message, setMessage] = useState('准备就绪')
   const [editing, setEditing] = useState<DailyReportRecord | null>(null)
+  const [editingBase, setEditingBase] = useState<{ markdown: string; version: number } | null>(null)
   const [actionResult, setActionResult] = useState<ActionResultView | null>(null)
   const [actionError, setActionError] = useState<string | null>(null)
-  const [chatInput, setChatInput] = useState('')
-  const [chatMessages, setChatMessages] = useState<AgentChatMessage[]>([
-    {
-      id: 'welcome',
-      role: 'assistant',
-      content: '你可以直接问日报、知识库和项目上下文，也可以让我重生成某天日报、追加补充内容或标记日报状态。',
-      sources: [],
-    },
-  ])
   const [showAllProjects, setShowAllProjects] = useState(false)
   const [projectScope, setProjectScope] = useState<ProjectScope>('all')
-  const [reportStatuses, setReportStatuses] = useState<Record<string, ReportStatus>>(() => readStoredReportStatuses())
+  const [selectedProject, setSelectedProject] = useState<string | null>(null)
+  const [reportQuery, setReportQuery] = useState('')
+  const [reportDateFrom, setReportDateFrom] = useState('')
+  const [reportDateTo, setReportDateTo] = useState('')
+  const [reportStatusFilter, setReportStatusFilter] = useState<ReportStatus | 'all'>('all')
+  const [showReportFilters, setShowReportFilters] = useState(false)
   const [editingRun, setEditingRun] = useState<ReportRunMetadata | null>(null)
-  const [activeTab, setActiveTab] = useState<ActiveTab>('reports')
+  const reportEvidenceRequest = useRef(0)
+  const reportEditorSession = useRef(0)
+  const reportDraftChangeSeq = useRef(0)
+  const [editingRevision, setEditingRevision] = useState<ReportRevisionState | null>(null)
+  const [sharePreview, setSharePreview] = useState<{ scope: 'work' | 'personal'; text: string; date: string; markdown: string; version?: number; omitted: string[] } | null>(null)
+  const [manualDraft, setManualDraft] = useState({
+    date: new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date()),
+    project: '', category: 'work' as ProjectCategory, requirement: '', progress: '', produced: '', referenceUrl: '', importance: 'normal' as 'high' | 'normal',
+  })
+  const [manualPanelOpen, setManualPanelOpen] = useState(false)
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(() => window.localStorage.getItem('daily-code-agent:sidebar-collapsed') === 'true')
+  const [recoveryFrom, setRecoveryFrom] = useState(() => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' }).format(addDays(new Date(), -6)))
+  const [recoveryTo, setRecoveryTo] = useState(() => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date()))
+  const [recoveryPreview, setRecoveryPreview] = useState<RecoveryPreview | null>(null)
+  const [recoveryResults, setRecoveryResults] = useState<RecoveryResult[] | null>(null)
+  const [recoveryJob, setRecoveryJob] = useState<RecoveryJob | null>(null)
+  const [recoveryError, setRecoveryError] = useState<string | null>(null)
+  const [manualEntries, setManualEntries] = useState<ManualWorkEntry[]>([])
+  const [manualEditingId, setManualEditingId] = useState<string | null>(null)
+  const [activeTab, setActiveTab] = useState<ActiveTab>(() =>
+    window.location.hash.startsWith('#knowledge-files') || window.location.hash === '#knowledge-current' ? 'knowledge' : 'reports')
+  const [knowledgeTab, setKnowledgeTab] = useState<KnowledgeTab>(() =>
+    window.location.hash === '#knowledge-files' || window.location.hash.startsWith('#knowledge-files?') ? 'files' : 'current')
+  const [fileRoute, setFileRoute] = useState(window.location.hash)
+  const [initialKnowledgeScope, setInitialKnowledgeScope] = useState<'personal' | 'work'>('work')
+  useEffect(() => {
+    function openKnowledgeRoute() {
+      const hash = window.location.hash
+      if (hash === '#knowledge-current') {
+        setActiveTab('knowledge')
+        setKnowledgeTab('current')
+        return
+      }
+      if (hash === '#knowledge-files' || hash.startsWith('#knowledge-files?')) {
+        setFileRoute(hash)
+        setActiveTab('knowledge')
+        setKnowledgeTab('files')
+      }
+    }
+    window.addEventListener('hashchange', openKnowledgeRoute)
+    return () => window.removeEventListener('hashchange', openKnowledgeRoute)
+  }, [])
   const [okr, setOkr] = useState<OkrData | null>(null)
   const [okrBoard, setOkrBoard] = useState<OkrBoard | null>(null)
   const [weeklyReports, setWeeklyReports] = useState<WeeklyReportRecord[]>([])
+  const [weeklyLoading, setWeeklyLoading] = useState(false)
   const [selectedWeeklyFrom, setSelectedWeeklyFrom] = useState<string | null>(null)
+  const [weeklyEditing, setWeeklyEditing] = useState<WeeklyReportRecord | null>(null)
+  const [weeklyBase, setWeeklyBase] = useState<{ markdown: string; version: number } | null>(null)
+  const [weeklyRevision, setWeeklyRevision] = useState<ReportRevisionState | null>(null)
+  const weeklyEditorSession = useRef(0)
+  const weeklyDraftChangeSeq = useRef(0)
+  const [weeklyConfirmedOnly, setWeeklyConfirmedOnly] = useState(true)
+  const [weeklySharePreview, setWeeklySharePreview] = useState<{ from: string; to: string; scope: 'raw' | 'work' | 'personal'; text: string; markdown: string; sources: Array<{ date: string; markdown: string; version?: number; status?: ReportStatus }>; omitted: string[] } | null>(null)
+  const [runHealth, setRunHealth] = useState<DailyRunHealth[]>([])
+  const [backupDate, setBackupDate] = useState(() => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date()))
+  const [dailyBackups, setDailyBackups] = useState<Array<{ id: string; createdAt: string; fileCount: number }>>([])
+  const [systemBackupInput, setSystemBackupInput] = useState<{ name: string; archive: unknown; preview: { fileCount: number; changed: number; newFiles: number; totalBytes: number; paths: string[]; fingerprint: string; consistency: 'verified' | 'unverified-safety-snapshot' } } | null>(null)
+  const [attributionView, setAttributionView] = useState<{
+    date: string
+    projects: Array<{ name: string; category: ProjectCategory }>
+    records: Array<{ id: string; tool: string; cwd?: string; tokens: number; inferredProject: string; project: string; overridden: boolean; ruleApplied?: boolean }>
+  } | null>(null)
+  const attributionRequest = useRef(0)
+  const currentAttributionDate = useRef(backupDate)
+  const [showAllAttribution, setShowAllAttribution] = useState(false)
+  const [rememberAttributionCwd, setRememberAttributionCwd] = useState(false)
   const [calendarYear, setCalendarYear] = useState(() => new Date().getFullYear())
   const [calendarMonth, setCalendarMonth] = useState(() => new Date().getMonth() + 1)
   const [selectedCalendarDate, setSelectedCalendarDate] = useState<string | null>(null)
+  const [monthlyProjectTokenData, setMonthlyProjectTokenData] = useState<MonthlyProjectTokenResponse | null>(null)
+  const [monthlyStatsRevision, setMonthlyStatsRevision] = useState(0)
+  const [showAllProjectTokens, setShowAllProjectTokens] = useState(false)
+
+  useEffect(() => {
+    window.localStorage.setItem('daily-code-agent:sidebar-collapsed', String(sidebarCollapsed))
+  }, [sidebarCollapsed])
+
+  useEffect(() => {
+    fetch('/api/report/recovery-job')
+      .then((response) => response.ok ? response.json() : null)
+      .then((data: { job: RecoveryJob | null } | null) => {
+        if (data?.job) {
+          setRecoveryJob(data.job)
+          if (data.job.status === 'completed') setRecoveryResults(data.job.results)
+        }
+      })
+      .catch(() => undefined)
+  }, [])
+
+  useEffect(() => {
+    if (recoveryJob?.status !== 'running') return
+    const timer = window.setInterval(() => {
+      void fetch('/api/report/recovery-job')
+        .then((response) => response.ok ? response.json() : null)
+        .then(async (data: { job: RecoveryJob | null } | null) => {
+          const job = data?.job
+          if (!job || job.id !== recoveryJob.id) return
+          setRecoveryJob(job)
+          if (job.status === 'completed') {
+            setRecoveryResults(job.results)
+            const statusResponse = await fetch('/api/status')
+            if (statusResponse.ok) setStatus(await statusResponse.json() as StatusResponse)
+            setMonthlyStatsRevision((value) => value + 1)
+          } else if (job.status === 'failed') {
+            setRecoveryError(job.error ?? '批量恢复失败')
+          }
+        })
+        .catch(() => undefined)
+    }, 2000)
+    return () => window.clearInterval(timer)
+  }, [recoveryJob?.id, recoveryJob?.status])
 
   const projectCategoryByName = useMemo(
     () => new Map((status?.projects ?? []).map((project) => [project.name, project.category])),
@@ -209,6 +374,8 @@ function App() {
     },
     [status?.reports],
   )
+  const todayKey = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date())
+  const todayReport = status?.reports.find((report) => report.date === todayKey)
   const reportCardViews = useMemo(() => {
     const views = buildReportCardViews(
       allReportRecords,
@@ -216,18 +383,42 @@ function App() {
       projectCategoryByName,
       status?.projectSystems ?? {},
       new Set(status?.mergedSystems ?? []),
+      selectedProject,
     )
     // 公司/个人模式下隐藏当天没有对应事项的空卡片
     const scoped = projectScope === 'all' ? views : views.filter((view) => view.totalItems > 0)
-    return selectedCalendarDate ? scoped.filter((view) => view.dailyReport.date === selectedCalendarDate) : scoped
-  }, [allReportRecords, selectedCalendarDate, projectScope, projectCategoryByName, status?.projectSystems, status?.mergedSystems])
-  const monthSummary = useMemo(
-    () => buildMonthSummary(allReportRecords, calendarYear, calendarMonth),
-    [allReportRecords, calendarYear, calendarMonth],
-  )
+    const dated = selectedCalendarDate ? scoped.filter((view) => view.dailyReport.date === selectedCalendarDate) : scoped
+    const ranged = dated.filter((view) =>
+      (!reportDateFrom || view.dailyReport.date >= reportDateFrom) &&
+      (!reportDateTo || view.dailyReport.date <= reportDateTo) &&
+      (reportStatusFilter === 'all' || (view.dailyReport.status ?? 'pending') === reportStatusFilter),
+    )
+    const needle = reportQuery.trim().toLocaleLowerCase()
+    return needle ? ranged.filter((view) => `${view.dailyReport.date}\n${view.dailyReport.markdown}`.toLocaleLowerCase().includes(needle)) : ranged
+  }, [allReportRecords, selectedCalendarDate, projectScope, projectCategoryByName, status?.projectSystems, status?.mergedSystems, selectedProject, reportQuery, reportDateFrom, reportDateTo, reportStatusFilter])
+  const monthSummary = useMemo(() => {
+    const local = buildMonthSummary(allReportRecords, calendarYear, calendarMonth)
+    const month = `${calendarYear}-${String(calendarMonth).padStart(2, '0')}`
+    if (!monthlyProjectTokenData || monthlyProjectTokenData.month !== month) {
+      return local
+    }
+    const projectTokens = monthlyProjectTokenData.projectTokens
+    return {
+      ...local,
+      projectTokens,
+      projectTokenMax: Math.max(projectTokens[0]?.tokens ?? 0, 1),
+      projectTokenTotal: projectTokens.reduce((sum, item) => sum + item.tokens, 0),
+    }
+  }, [allReportRecords, calendarYear, calendarMonth, monthlyProjectTokenData])
+  const calendarWeeks = useMemo(() => buildCalendarCells(monthSummary.days), [monthSummary.days])
   const activeProjects = useMemo(() => getActiveProjects(allReportRecords, scopedProjects), [allReportRecords, scopedProjects])
   const visibleProjects = showAllProjects ? scopedProjects : activeProjects.slice(0, 7)
   const discoveryItems = useMemo(() => discoveryDashboard?.items ?? [], [discoveryDashboard?.items])
+  // 顶部统计口径与「候选」一致：仅统计未沉底的候选条目，避免把历史沉底条目算进高有效 / README 受限。
+  const activeCandidates = useMemo(
+    () => discoveryItems.filter((item) => item.status === 'candidate' && !item.stale),
+    [discoveryItems],
+  )
   const filteredDiscoveries = useMemo(
     () =>
       discoveryItems.filter((item) => {
@@ -264,10 +455,201 @@ function App() {
 
   async function loadStatus() {
     const response = await fetch('/api/status')
+    if (!response.ok) throw new Error(`状态读取失败：${response.status}`)
     setStatus(await response.json())
+    setMonthlyProjectTokenData(null)
+    setMonthlyStatsRevision((revision) => revision + 1)
   }
 
-  async function loadKbDashboard() {
+  async function saveLlmConfig() {
+    setBusy('llm')
+    try {
+      const baseUrl = (llmForm.baseUrl ?? status?.config.llmBaseUrl ?? 'https://api.openai.com/v1').trim()
+      const model = (llmForm.model ?? status?.config.llmModel ?? 'gpt-4.1-mini').trim()
+      const apiKey = llmForm.apiKey?.trim()
+      const response = await fetch('/api/config/llm', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ...(apiKey ? { apiKey } : {}),
+          baseUrl,
+          model,
+        }),
+      })
+      const data = (await response.json()) as { message?: string; llmEnabled?: boolean; llmBaseUrl?: string; llmModel?: string }
+      if (!response.ok) throw new Error(data.message ?? `保存失败：${response.status}`)
+      await loadStatus()
+      setLlmForm({ apiKey: '', baseUrl: data.llmBaseUrl ?? baseUrl, model: data.llmModel ?? model })
+      setToast({ kind: 'success', text: data.llmEnabled ? '模型配置已保存' : '已保存，但尚未填写 API Key' })
+    } catch (error) {
+      setToast({ kind: 'error', text: `保存失败：${error instanceof Error ? error.message : '未知错误'}` })
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  async function loadWeeklyReports(): Promise<WeeklyReportRecord[]> {
+    const response = await fetch('/api/weekly')
+    if (!response.ok) throw new Error(`周报读取失败：${response.status}`)
+    const data = (await response.json()) as { reports: WeeklyReportRecord[] }
+    setWeeklyReports(data.reports)
+    return data.reports
+  }
+
+  async function loadDailyBackups(date: string) {
+    const response = await fetch(`/api/backups/daily/${date}`)
+    if (!response.ok) throw new Error(`备份读取失败：${response.status}`)
+    const data = (await response.json()) as { backups: Array<{ id: string; createdAt: string; fileCount: number }> }
+    setDailyBackups(data.backups)
+  }
+
+  async function loadProjectAttribution(date: string) {
+    const request = ++attributionRequest.current
+    try {
+      const response = await fetch(`/api/project-attribution/${date}`)
+      if (!response.ok) throw new Error(`归属记录读取失败：${response.status}`)
+      const data = await response.json()
+      if (request === attributionRequest.current) setAttributionView(data)
+    } catch (error) {
+      if (request === attributionRequest.current) setAttributionView(null)
+      throw error
+    }
+  }
+
+  async function correctProjectAttribution(recordId: string, project: string | null) {
+    if (attributionView?.date !== backupDate) return
+    const request = attributionRequest.current
+    try {
+      setBusy('project-attribution')
+      setActionError(null)
+      const response = await fetch(`/api/project-attribution/${attributionView.date}`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ recordId, project, rememberCwd: rememberAttributionCwd }),
+      })
+      const data = await response.json()
+      if (!response.ok) throw new Error(data.message ?? `归属更正失败：${response.status}`)
+      if (request === attributionRequest.current && data.date === currentAttributionDate.current) setAttributionView(data)
+      setRememberAttributionCwd(false)
+      await loadStatus()
+      setMessage(data.statsRefreshed ? '项目归属已更正，统计已刷新' : '项目归属已保存；该日期没有运行数据可刷新')
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : '项目归属更正失败')
+    } finally { setBusy(null) }
+  }
+
+  async function createDailyBackup() {
+    try {
+      setBusy('backup-create')
+      const response = await fetch(`/api/backups/daily/${backupDate}`, { method: 'POST' })
+      const data = (await response.json()) as { backup?: unknown; message?: string }
+      if (!response.ok) throw new Error(data.message ?? `备份失败：${response.status}`)
+      await loadDailyBackups(backupDate)
+      setMessage(data.backup ? '日报备份已创建' : '该日期暂无可备份数据')
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : '备份失败')
+    } finally { setBusy(null) }
+  }
+
+  async function restoreDailyBackup(id: string) {
+    try {
+      setBusy('backup-restore')
+      setActionError(null)
+      const response = await fetch(`/api/backups/daily/${backupDate}/restore`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id }),
+      })
+      const data = (await response.json()) as { message?: string }
+      if (!response.ok) throw new Error(data.message ?? `恢复失败：${response.status}`)
+      await Promise.all([loadStatus(), loadDailyBackups(backupDate)])
+      setMessage('日报备份已恢复；恢复前状态也已自动备份')
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : '恢复失败')
+    } finally { setBusy(null) }
+  }
+
+  async function exportSystemBackup() {
+    try {
+      setBusy('system-backup-export')
+      setActionError(null)
+      const response = await fetch('/api/system-backup/export', { method: 'POST' })
+      if (!response.ok) {
+        const data = await response.json() as { message?: string }
+        throw new Error(data.message ?? `整库导出失败：${response.status}`)
+      }
+      const blob = await response.blob()
+      const url = URL.createObjectURL(blob)
+      const link = document.createElement('a')
+      link.href = url
+      link.download = `daily-code-agent-${new Date().toISOString().slice(0, 10)}.json`
+      document.body.append(link)
+      link.click()
+      link.remove()
+      window.setTimeout(() => URL.revokeObjectURL(url), 60_000)
+      setMessage('整库备份已导出；请妥善保存，文件包含日报正文与项目记录')
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : '整库导出失败')
+    } finally { setBusy(null) }
+  }
+
+  async function previewSystemBackupFile(file?: File) {
+    setSystemBackupInput(null)
+    if (!file) return
+    try {
+      setBusy('system-backup-preview')
+      setActionError(null)
+      const archive = JSON.parse(await file.text()) as unknown
+      const response = await fetch('/api/system-backup/preview', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ archive }),
+      })
+      const data = await response.json() as { preview?: { fileCount: number; changed: number; newFiles: number; totalBytes: number; paths: string[]; fingerprint: string; consistency: 'verified' | 'unverified-safety-snapshot' }; message?: string }
+      if (!response.ok || !data.preview) throw new Error(data.message ?? `备份预览失败：${response.status}`)
+      setSystemBackupInput({ name: file.name, archive, preview: data.preview })
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : '备份文件读取失败')
+    } finally { setBusy(null) }
+  }
+
+  async function restoreSystemBackupFile() {
+    if (!systemBackupInput) return
+    const { archive, preview } = systemBackupInput
+    const warning = preview.consistency === 'unverified-safety-snapshot' ? '此备份是故障态安全快照，报告与版本证据可能不一致；恢复后需检查并修复。\n' : ''
+    if (!window.confirm(`${warning}将恢复 ${preview.fileCount} 个文件，其中 ${preview.changed} 个会被覆盖、${preview.newFiles} 个会新增。恢复前会自动保存当前状态。确定继续吗？`)) return
+    try {
+      setBusy('system-backup-restore')
+      setActionError(null)
+      const response = await fetch('/api/system-backup/restore', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ archive, expectedFingerprint: preview.fingerprint }),
+      })
+      const data = await response.json() as { safetyBackupPath?: string; message?: string }
+      if (!response.ok) {
+        if (response.status === 409) setSystemBackupInput(null)
+        throw new Error(data.message ?? `整库恢复失败：${response.status}`)
+      }
+      window.alert(`恢复完成。恢复前状态已保存到：${data.safetyBackupPath ?? '本机备份目录'}。页面将重新载入。`)
+      window.location.reload()
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : '整库恢复失败')
+    } finally { setBusy(null) }
+  }
+
+  useEffect(() => {
+    let active = true
+    const month = `${calendarYear}-${String(calendarMonth).padStart(2, '0')}`
+    fetch(`/api/project-stats?month=${month}`)
+      .then(async (response) => {
+        if (!response.ok) throw new Error(`项目统计请求失败：${response.status}`)
+        return (await response.json()) as MonthlyProjectTokenResponse
+      })
+      .then((data) => {
+        if (active) setMonthlyProjectTokenData(data)
+      })
+      .catch(() => {
+        if (active) setMonthlyProjectTokenData(null)
+      })
+    return () => {
+      active = false
+    }
+  }, [calendarYear, calendarMonth, monthlyStatsRevision])
+
+  const loadKbDashboard = useCallback(async () => {
     try {
       const response = await fetch('/api/kb/status')
       if (!response.ok) {
@@ -279,7 +661,7 @@ function App() {
       setKbDashboard(null)
       setKbDashboardError(error instanceof Error ? error.message : '知识库暂不可用')
     }
-  }
+  }, [])
 
   async function loadDiscoveryDashboard() {
     const response = await fetch('/api/discoveries')
@@ -290,9 +672,48 @@ function App() {
 
   async function refresh() {
     setBusy('refresh')
-    await Promise.all([loadStatus(), loadKbDashboard(), loadDiscoveryDashboard()])
+    await Promise.all([loadStatus(), activeTab === 'knowledge' && knowledgeTab !== 'current' && knowledgeTab !== 'files' ? loadKbDashboard() : Promise.resolve(), loadDiscoveryDashboard()])
     setMessage('状态已刷新')
     setBusy(null)
+  }
+
+  async function previewRecovery() {
+    setBusy('preview-recovery')
+    setRecoveryError(null)
+    setRecoveryResults(null)
+    try {
+      const query = new URLSearchParams({ from: recoveryFrom, to: recoveryTo })
+      const response = await fetch(`/api/report/recovery-preview?${query}`)
+      const data = await response.json() as RecoveryPreview & { message?: string }
+      if (!response.ok) throw new Error(data.message ?? '预览失败')
+      setRecoveryPreview(data)
+    } catch (error) {
+      setRecoveryPreview(null)
+      setRecoveryError(error instanceof Error ? error.message : '预览失败')
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  async function runRecovery() {
+    if (!recoveryPreview?.recoverable.length) return
+    setBusy('recover-fallback')
+    setRecoveryError(null)
+    try {
+      const response = await fetch('/api/report/recover', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ from: recoveryPreview.from, to: recoveryPreview.to }),
+      })
+      const data = await response.json() as RecoveryJob & { message?: string }
+      if (!response.ok || !data.id) throw new Error(data.message ?? '恢复失败')
+      setRecoveryJob(data)
+      setRecoveryResults(null)
+      setRecoveryPreview(null)
+    } catch (error) {
+      setRecoveryError(error instanceof Error ? error.message : '恢复失败')
+    } finally {
+      setBusy(null)
+    }
   }
 
   async function refreshDiscoveries() {
@@ -386,147 +807,478 @@ function App() {
     setMessage('已复制 Skill 草案路径')
   }
 
-  async function refreshQaRecords() {
-    try {
-      setBusy('qa-records')
-      setActionError(null)
-      const response = await fetch('/api/qa-records/refresh', { method: 'POST', headers: { 'Content-Type': 'application/json' } })
-      const data = (await response.json()) as { summary: QaRecordsSummary }
-      if (!response.ok) {
-        throw new Error((data as { message?: string })?.message ?? `请求失败：${response.status}`)
-      }
-      setStatus((current) => (current ? { ...current, qaRecordsSummary: data.summary } : current))
-      setMessage('问答记录已刷新')
-      await loadStatus()
-    } catch (error) {
-      setActionError(error instanceof Error ? error.message : '刷新问答记录失败')
-      setMessage('操作失败')
-    } finally {
-      setBusy(null)
-    }
-  }
-
   async function saveEditedReport() {
     if (!editing) {
       return
     }
-    setBusy('save-report')
-    const response = await fetch(`/api/reports/${editing.date}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ markdown: editing.markdown }),
-    })
-    const data = (await response.json()) as { report: DailyReportRecord }
-    setStatus((current) =>
-      current
-        ? {
-            ...current,
-            latestReport: data.report.date === splitMarkdownDate(current.latestReport).date ? data.report.markdown : current.latestReport,
-            reports: current.reports.map((report) => (report.date === data.report.date ? data.report : report)),
-          }
-        : current,
-    )
-    setEditing(null)
-    setEditingRun(null)
-    setMessage('日报已修改')
-    setBusy(null)
-  }
-
-  async function openReportDetail(report: DailyReportRecord) {
-    setEditing(report)
-    setEditingRun(null)
     try {
-      const response = await fetch(`/api/reports/${report.date}/run`)
-      if (response.ok) {
-        setEditingRun((await response.json()) as ReportRunMetadata)
-      }
-    } catch {
-      setEditingRun(null)
-    }
-  }
-
-  async function regenerateReport(date: string) {
-    await runAction('report', '/api/report/generate', { date })
-  }
-
-  function updateReportStatus(date: string, nextStatus: ReportStatus) {
-    setReportStatuses((current) => {
-      const next = { ...current, [date]: nextStatus }
-      window.localStorage.setItem('daily-code-agent.report-statuses', JSON.stringify(next))
-      return next
-    })
-  }
-
-  function mergeReportIntoStatus(report: DailyReportRecord) {
-    setStatus((current) =>
-      current
-        ? {
-            ...current,
-            latestReport: report.date === splitMarkdownDate(current.latestReport).date ? report.markdown : current.latestReport,
-            reports: current.reports.some((item) => item.date === report.date)
-              ? current.reports.map((item) => (item.date === report.date ? report : item))
-              : [report, ...current.reports].sort((left, right) => right.date.localeCompare(left.date)),
-          }
-        : current,
-    )
-  }
-
-  async function sendChatMessage(nextMessage = chatInput.trim()) {
-    const content = nextMessage.trim()
-    if (!content || busy === 'chat') {
-      return
-    }
-    const userMessage: AgentChatMessage = { id: createMessageId('user'), role: 'user', content }
-    const history = [...chatMessages, userMessage]
-    setChatMessages(history)
-    setChatInput('')
-    setBusy('chat')
-    setActionError(null)
-    try {
-      const response = await fetch('/api/chat', {
+      setBusy('save-report')
+      setActionError(null)
+      const response = await fetch(`/api/reports/${editing.date}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          message: content,
-          messages: history
-            .filter((message) => message.id !== 'welcome')
-            .slice(-8)
-            .map((message) => ({ role: message.role, content: message.content })),
-        }),
+        body: JSON.stringify({ markdown: editing.markdown, expectedMarkdown: editingBase?.markdown, expectedVersion: editingBase?.version }),
       })
-      const data = (await response.json()) as ChatAgentResult
-      if (!response.ok) {
-        throw new Error((data as { message?: string })?.message ?? `请求失败：${response.status}`)
-      }
-      if (data.action?.type === 'set_report_status' && data.action.date && data.action.status) {
-        updateReportStatus(data.action.date, data.action.status)
-      }
-      if (data.report) {
-        mergeReportIntoStatus(data.report)
-      }
-      setChatMessages((current) => [
+      const data = (await response.json()) as { report?: DailyReportRecord; message?: string }
+      if (!response.ok || !data.report) throw new Error(data.message ?? `保存失败：${response.status}`)
+      const saved = data.report
+      setStatus((current) => current ? {
         ...current,
-        { id: createMessageId('assistant'), role: 'assistant', content: data.message, sources: data.sources },
-      ])
-      setMessage('Agent 已回复')
+        latestReport: saved.date === splitMarkdownDate(current.latestReport).date ? saved.markdown : current.latestReport,
+        reports: current.reports.map((report) => report.date === saved.date ? saved : report),
+      } : current)
+      reportEvidenceRequest.current += 1
+      reportEditorSession.current += 1
+      setEditing(null)
+      setEditingBase(null)
+      setEditingRun(null)
+      setMessage('日报已修改')
+      setToast({ kind: 'success', text: '日报已保存' })
     } catch (error) {
-      const detail = error instanceof Error ? error.message : 'Agent 回复失败'
+      const detail = error instanceof Error ? error.message : '日报保存失败'
       setActionError(detail)
-      setChatMessages((current) => [
-        ...current,
-        { id: createMessageId('assistant-error'), role: 'assistant', content: `这次回答失败：${detail}`, sources: [] },
-      ])
-      setMessage('操作失败')
+      setMessage('日报保存失败，编辑内容已保留')
+      setToast({ kind: 'error', text: `保存失败，内容已保留：${detail}` })
     } finally {
       setBusy(null)
     }
   }
 
-  function askAgent(question: string) {
-    setActiveTab('agent')
-    void sendChatMessage(question)
+  const closeReportEditor = useCallback(() => {
+    if (editing && editingBase && editing.markdown !== editingBase.markdown &&
+        !window.confirm('当前日报有未保存的修改，确定关闭吗？')) return
+    reportEvidenceRequest.current += 1
+    reportEditorSession.current += 1
+    setEditing(null)
+    setEditingBase(null)
+    setEditingRun(null)
+    setEditingRevision(null)
+    setSharePreview(null)
+  }, [editing, editingBase])
+
+  async function loadReportEvidence(date: string) {
+    const request = ++reportEvidenceRequest.current
+    try {
+      const [response, revisionResponse] = await Promise.all([
+        fetch(`/api/reports/${date}/run`),
+        fetch(`/api/reports/${date}/revisions`),
+      ])
+      const run = response.ok ? await response.json() as ReportRunMetadata : null
+      const revision = revisionResponse.ok
+        ? ((await revisionResponse.json()) as { revision: ReportRevisionState | null }).revision
+        : null
+      if (request !== reportEvidenceRequest.current) return
+      setEditingRun(run)
+      setEditingRevision(revision)
+    } catch {
+      if (request === reportEvidenceRequest.current) {
+        setEditingRun(null)
+        setEditingRevision(null)
+      }
+    }
   }
 
+  async function openReportDetail(report: DailyReportRecord) {
+    reportEditorSession.current += 1
+    setEditing(report)
+    setEditingBase({ markdown: report.markdown, version: report.version ?? 0 })
+    setEditingRun(null)
+    setEditingRevision(null)
+    setSharePreview(null)
+    setActionError(null)
+    await loadReportEvidence(report.date)
+  }
+
+  async function updateItemStage(date: string, itemId: string, stage: NonNullable<ReportRunMetadata['items']>[number]['deliveryStage']) {
+    try {
+      setBusy('item-stage')
+      setActionError(null)
+      const response = await fetch(`/api/reports/${date}/items/${itemId}/stage`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ stage }),
+      })
+      const data = (await response.json()) as { item?: NonNullable<ReportRunMetadata['items']>[number]; message?: string }
+      if (!response.ok || !data.item) throw new Error(data.message ?? `状态更新失败：${response.status}`)
+      setEditingRun((current) => current ? { ...current, items: current.items?.map((item) => item.id === itemId ? data.item! : item) } : current)
+      setMessage('条目进度已更新')
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : '条目进度更新失败')
+    } finally { setBusy(null) }
+  }
+
+  async function regenerateReport(date: string) {
+    if (editing && editingBase && editing.markdown !== editingBase.markdown) {
+      setActionError('请先保存当前编辑内容，再重新生成日报。')
+      return
+    }
+    const session = reportEditorSession.current
+    const draftChangeSeq = reportDraftChangeSeq.current
+    const success = await runAction('report', '/api/report/generate', { date })
+    if (!success || session !== reportEditorSession.current || draftChangeSeq !== reportDraftChangeSeq.current) return
+    const response = await fetch('/api/reports')
+    if (response.ok) {
+      const data = (await response.json()) as { reports: DailyReportRecord[] }
+      if (session !== reportEditorSession.current || draftChangeSeq !== reportDraftChangeSeq.current) return
+      const refreshed = data.reports.find((report) => report.date === date)
+      if (refreshed) {
+        setSharePreview(null)
+        setEditing(refreshed)
+        setEditingBase({ markdown: refreshed.markdown, version: refreshed.version ?? 0 })
+        await loadReportEvidence(date)
+      }
+    }
+  }
+
+  async function updateReportStatus(date: string, nextStatus: ReportStatus) {
+    if (!editing || (editingBase && editing.markdown !== editingBase.markdown)) {
+      setActionError('请先保存当前编辑内容，再修改确认状态。')
+      return
+    }
+    try {
+      setBusy('report-status')
+      setActionError(null)
+      const response = await fetch(`/api/reports/${date}/status`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ status: nextStatus, expectedVersion: editing.version ?? 0 }),
+      })
+      const data = (await response.json()) as { revision?: { version: number; status: ReportStatus }; message?: string }
+      if (!response.ok || !data.revision) throw new Error(data.message ?? `状态更新失败：${response.status}`)
+      setSharePreview(null)
+      setEditing((current) => current ? { ...current, status: data.revision!.status, version: data.revision!.version } : current)
+      setEditingBase((current) => current ? { ...current, version: data.revision!.version } : current)
+      setStatus((current) => current ? { ...current, reports: current.reports.map((report) => report.date === date ? { ...report, status: data.revision!.status, version: data.revision!.version } : report) } : current)
+      setMessage('日报状态已更新')
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : '状态更新失败')
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  async function applyReportCandidate() {
+    if (!editing || !editing.candidateMarkdown || !editingBase) return
+    if (editing.markdown !== editingBase.markdown) {
+      setActionError('请先保存当前编辑内容，再采用候选版本。')
+      return
+    }
+    try {
+      setBusy('apply-candidate')
+      setActionError(null)
+      const response = await fetch(`/api/reports/${editing.date}/apply-candidate`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ expectedVersion: editing.version ?? 0 }),
+      })
+      const data = (await response.json()) as { report?: DailyReportRecord; message?: string }
+      if (!response.ok || !data.report) throw new Error(data.message ?? `采用失败：${response.status}`)
+      setSharePreview(null)
+      setEditing(data.report)
+      setEditingBase({ markdown: data.report.markdown, version: data.report.version ?? 0 })
+      await loadStatus()
+      setMessage('已采用生成版本')
+      await loadReportEvidence(data.report.date)
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : '采用生成版本失败')
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  async function restoreReportVersion(restoreVersion: number) {
+    if (!editing || !editingBase) return
+    if (editing.markdown !== editingBase.markdown) {
+      setActionError('请先保存当前编辑内容，再恢复历史版本。')
+      return
+    }
+    try {
+      setBusy('restore-report')
+      setActionError(null)
+      const response = await fetch(`/api/reports/${editing.date}/restore`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ restoreVersion, expectedVersion: editing.version ?? 0 }),
+      })
+      const data = (await response.json()) as { report?: DailyReportRecord; message?: string }
+      if (!response.ok || !data.report) throw new Error(data.message ?? `恢复失败：${response.status}`)
+      setSharePreview(null)
+      setEditing(data.report)
+      setEditingBase({ markdown: data.report.markdown, version: data.report.version ?? 0 })
+      await loadStatus()
+      await loadReportEvidence(data.report.date)
+      setMessage(`已恢复版本 ${restoreVersion}`)
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : '恢复历史版本失败')
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  function previewReportShare(scope: 'work' | 'personal') {
+    if (!editing) return
+    const draft = scope === 'work' && (editing.status !== 'confirmed' || editing.markdown !== editingBase?.markdown)
+      ? { text: `${editing.date} 工作汇报\n\n当前日报尚未确认，或存在未保存改动；请先保存、核对并确认正文。`, omitted: [] }
+      : buildVerifiedShareDraft(editing.date, editing.markdown, editingRun, projectCategoryByName, scope)
+    setSharePreview({ scope, date: editing.date, markdown: editing.markdown, version: editing.version, ...draft })
+  }
+
+  async function previewWeeklyShare(report: WeeklyReportRecord, scope: 'work' | 'personal') {
+    try {
+      setBusy('weekly-share')
+      setActionError(null)
+      const dailyReports = (status?.reports ?? [])
+        .filter((daily) => daily.date >= report.from && daily.date <= report.to && (scope === 'personal' || daily.status === 'confirmed'))
+        .sort((a, b) => a.date.localeCompare(b.date))
+      const evidence = await Promise.all(dailyReports.map(async (daily) => {
+        const response = await fetch(`/api/reports/${daily.date}/run`)
+        if (!response.ok) throw new Error(`${daily.date} 来源读取失败：${response.status}`)
+        return { daily, run: await response.json() as ReportRunMetadata }
+      }))
+      const lines = [`${report.from} ~ ${report.to} ${scope === 'work' ? '公司工作汇报' : '个人工作复盘'}`]
+      const omitted: string[] = []
+      for (const { daily, run } of evidence) {
+        const draft = buildVerifiedShareDraft(daily.date, daily.markdown, run, projectCategoryByName, scope)
+        omitted.push(...draft.omitted)
+        const body = draft.text.split('\n').slice(1).join('\n').trim()
+        if (body && !body.includes('暂无可从当前正文与来源同时核验的对应类别事项。')) lines.push('', `## ${daily.date}`, body)
+      }
+      if (lines.length === 1) lines.push('', '本周暂无可从当前正文与来源同时核验的对应类别事项。')
+      setWeeklySharePreview({ from: report.from, to: report.to, scope, text: lines.join('\n'), markdown: report.markdown, sources: (status?.reports ?? []).filter((daily) => daily.date >= report.from && daily.date <= report.to).map((daily) => ({ date: daily.date, markdown: daily.markdown, version: daily.version, status: daily.status })), omitted })
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : '周报来源读取失败')
+    } finally { setBusy(null) }
+  }
+
+  async function copyReportShare() {
+    if (!sharePreview || !editing || editing.date !== sharePreview.date || editing.markdown !== sharePreview.markdown || editing.version !== sharePreview.version ||
+      (sharePreview.scope === 'work' && (editing.status !== 'confirmed' || editing.markdown !== editingBase?.markdown))) {
+      setActionError('日报正文或状态已变化，请重新生成预览。')
+      setSharePreview(null)
+      return
+    }
+    try {
+      const response = await fetch('/api/reports')
+      if (!response.ok) throw new Error('无法核对日报当前版本')
+      const data = await response.json() as { reports: DailyReportRecord[] }
+      const current = data.reports.find((report) => report.date === sharePreview.date)
+      if (!current || current.markdown !== sharePreview.markdown || current.version !== sharePreview.version ||
+        (sharePreview.scope === 'work' && current.status !== 'confirmed')) {
+        setSharePreview(null)
+        throw new Error('日报正文或确认状态已变化，请重新生成预览')
+      }
+      await navigator.clipboard.writeText(sharePreview.text)
+      setMessage('汇报正文已复制')
+      setToast({ kind: 'success', text: '汇报正文已复制' })
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : '复制失败，请从预览框中手动复制。')
+    }
+  }
+
+  async function submitManualWork() {
+    try {
+      setBusy('manual-work')
+      setActionError(null)
+      const response = await fetch(manualEditingId ? `/api/manual-work/${manualDraft.date}/${manualEditingId}` : '/api/manual-work', {
+        method: manualEditingId ? 'PUT' : 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(manualDraft),
+      })
+      const data = (await response.json()) as { result?: { protected?: boolean }; message?: string }
+      if (!response.ok) throw new Error(data.message ?? `保存失败：${response.status}`)
+      await loadStatus()
+      await loadManualEntries(manualDraft.date)
+      setManualEditingId(null)
+      setManualDraft((current) => ({ ...current, requirement: '', progress: '', produced: '', referenceUrl: '', importance: 'normal' }))
+      const detail = data.message ?? (data.result?.protected ? '人工事项已保存，新生成版本待审' : '人工事项已加入日报')
+      setMessage(detail)
+      setToast({ kind: 'success', text: detail })
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : '人工事项保存失败'
+      setActionError(detail)
+      setMessage('人工事项保存失败，输入已保留')
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  async function loadManualEntries(date: string) {
+    const response = await fetch(`/api/manual-work/${date}`)
+    if (!response.ok) throw new Error(`人工事项读取失败：${response.status}`)
+    setManualEntries(((await response.json()) as { entries: ManualWorkEntry[] }).entries)
+  }
+
+  async function removeManualEntry(entry: ManualWorkEntry) {
+    try {
+      setBusy('manual-delete')
+      setActionError(null)
+      const response = await fetch(`/api/manual-work/${entry.date}/${entry.id}`, { method: 'DELETE' })
+      const data = (await response.json()) as { message?: string }
+      if (!response.ok) throw new Error(data.message ?? `删除失败：${response.status}`)
+      await Promise.all([loadStatus(), loadManualEntries(entry.date)])
+      if (manualEditingId === entry.id) setManualEditingId(null)
+      setMessage(data.message ?? '人工事项已删除，新日报版本待审')
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : '删除人工事项失败')
+    } finally { setBusy(null) }
+  }
+
+  function promoteLearningOutcome(input: { id: string; title: string; note: string }) {
+    setManualEditingId(null)
+    setManualDraft((current) => ({ ...current, project: 'daily-code-agent', category: 'personal', requirement: `Agent 学习：${input.title}`, progress: input.note, produced: '', referenceUrl: '', importance: 'normal' }))
+    setManualPanelOpen(true)
+    setActiveTab('reports')
+    setMessage(`第 ${input.id} 课的复盘已带入补记表单，请核对后保存。`)
+  }
+
+  function promoteDiscoveryOutcome(item: AgentDiscoveryItem) {
+    setManualEditingId(null)
+    setManualDraft((current) => ({ ...current, project: 'daily-code-agent', category: 'personal', requirement: `研究 ${item.name}`, progress: '', produced: '', referenceUrl: item.url, importance: 'normal' }))
+    setManualPanelOpen(true)
+    setSelectedDiscovery(null)
+    setActiveTab('reports')
+    setMessage('发现链接已带入补记表单；请填写实际完成的研究结果。')
+  }
+
+  function closeWeeklyEditor(): boolean {
+    if (weeklyEditing && weeklyBase && weeklyEditing.markdown !== weeklyBase.markdown &&
+        !window.confirm('当前周报有未保存的修改，确定放弃吗？')) return false
+    weeklyEditorSession.current += 1
+    setWeeklyEditing(null)
+    setWeeklyBase(null)
+    setWeeklyRevision(null)
+    return true
+  }
+
+  async function copyWeeklyShare() {
+    if (!weeklySharePreview) return
+    try {
+      if (weeklySharePreview.scope === 'raw') {
+        const response = await fetch('/api/weekly')
+        if (!response.ok) throw new Error('无法核对周报当前版本')
+        const data = await response.json() as { reports: WeeklyReportRecord[] }
+        const current = data.reports.find((report) => report.from === weeklySharePreview.from && report.to === weeklySharePreview.to)
+        if (current?.markdown !== weeklySharePreview.markdown) throw new Error('周报正文已变化，请重新预览')
+      } else {
+        const response = await fetch('/api/reports')
+        if (!response.ok) throw new Error('无法核对日报当前版本')
+        const data = await response.json() as { reports: DailyReportRecord[] }
+        const current = data.reports.filter((daily) => daily.date >= weeklySharePreview.from && daily.date <= weeklySharePreview.to)
+          .map((daily) => ({ date: daily.date, markdown: daily.markdown, version: daily.version, status: daily.status }))
+        if (JSON.stringify(current) !== JSON.stringify(weeklySharePreview.sources)) throw new Error('周内日报正文或确认状态已变化，请重新预览')
+      }
+      await navigator.clipboard.writeText(weeklySharePreview.text)
+      setToast({ kind: 'success', text: '已复制周报正文' })
+    } catch (error) {
+      setWeeklySharePreview(null)
+      setActionError(error instanceof Error ? error.message : '复制失败，请重新预览')
+      setToast({ kind: 'error', text: error instanceof Error ? error.message : '复制失败，请重新预览' })
+    }
+  }
+
+  async function loadWeeklyRevision(report: WeeklyReportRecord, session: number) {
+    const response = await fetch(`/api/weekly/${report.from}/${report.to}/revisions`)
+    if (response.ok) {
+      const data = (await response.json()) as { revision: ReportRevisionState | null }
+      if (session === weeklyEditorSession.current) setWeeklyRevision(data.revision)
+    }
+  }
+
+  async function regenerateWeekly(report: WeeklyReportRecord) {
+    if (weeklyEditing && weeklyBase && weeklyEditing.markdown !== weeklyBase.markdown) {
+      setActionError('请先保存周报编辑内容，再重新生成。')
+      return
+    }
+    const session = weeklyEditorSession.current
+    const draftChangeSeq = weeklyDraftChangeSeq.current
+    try {
+      setBusy('weekly-generate')
+      setActionError(null)
+      const response = await fetch('/api/weekly/generate', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ date: report.from, confirmedOnly: weeklyConfirmedOnly }),
+      })
+      const data = (await response.json()) as { protected?: boolean; message?: string }
+      if (!response.ok) throw new Error(data.message ?? `周报生成失败：${response.status}`)
+      const reports = await loadWeeklyReports()
+      if (session !== weeklyEditorSession.current || draftChangeSeq !== weeklyDraftChangeSeq.current) return
+      setWeeklySharePreview(null)
+      const refreshed = reports.find((item) => item.from === report.from)
+      if (refreshed && weeklyEditing?.from === report.from) {
+        setWeeklyEditing(refreshed)
+        setWeeklyBase({ markdown: refreshed.markdown, version: refreshed.version ?? 0 })
+        await loadWeeklyRevision(refreshed, session)
+      }
+      setMessage(data.protected ? '新周报已生成待审，原文保留' : '周报已更新')
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : '周报生成失败')
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  async function openWeeklyEditor(report: WeeklyReportRecord) {
+    const session = ++weeklyEditorSession.current
+    setWeeklyEditing(report)
+    setWeeklyBase({ markdown: report.markdown, version: report.version ?? 0 })
+    setWeeklyRevision(null)
+    setActionError(null)
+    await loadWeeklyRevision(report, session)
+  }
+
+  async function saveWeeklyEditor() {
+    if (!weeklyEditing || !weeklyBase) return
+    const session = weeklyEditorSession.current
+    try {
+      setBusy('weekly-save')
+      setActionError(null)
+      const response = await fetch(`/api/weekly/${weeklyEditing.from}/${weeklyEditing.to}`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ markdown: weeklyEditing.markdown, expectedMarkdown: weeklyBase.markdown, expectedVersion: weeklyBase.version }),
+      })
+      const data = (await response.json()) as { revision?: ReportRevisionState; message?: string }
+      if (!response.ok || !data.revision) throw new Error(data.message ?? `周报保存失败：${response.status}`)
+      const reports = await loadWeeklyReports()
+      if (session !== weeklyEditorSession.current) return
+      setWeeklySharePreview(null)
+      const refreshed = reports.find((item) => item.from === weeklyEditing.from)
+      if (refreshed) {
+        setWeeklyEditing(refreshed)
+        setWeeklyBase({ markdown: refreshed.markdown, version: refreshed.version ?? 0 })
+      }
+      setWeeklyRevision(data.revision)
+      setMessage('周报已保存')
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : '周报保存失败，输入已保留')
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  async function mutateWeeklyRevision(report: WeeklyReportRecord, action: 'status' | 'apply-candidate' | 'restore', body: Record<string, unknown>) {
+    if (weeklyEditing && weeklyBase && weeklyEditing.markdown !== weeklyBase.markdown) {
+      setActionError('请先保存周报编辑内容。')
+      return
+    }
+    const session = weeklyEditorSession.current
+    try {
+      setBusy(`weekly-${action}`)
+      setActionError(null)
+      const response = await fetch(`/api/weekly/${report.from}/${report.to}/${action}`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...body, expectedVersion: report.version ?? 0 }),
+      })
+      const data = (await response.json()) as { revision?: ReportRevisionState; message?: string }
+      if (!response.ok || !data.revision) throw new Error(data.message ?? `周报操作失败：${response.status}`)
+      const reports = await loadWeeklyReports()
+      if (session !== weeklyEditorSession.current) return
+      setWeeklySharePreview(null)
+      const refreshed = reports.find((item) => item.from === report.from)
+      if (refreshed) {
+        setWeeklyEditing(refreshed)
+        setWeeklyBase({ markdown: refreshed.markdown, version: refreshed.version ?? 0 })
+      }
+      setWeeklyRevision(data.revision)
+      setMessage('周报版本已更新')
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : '周报操作失败')
+    } finally {
+      setBusy(null)
+    }
+  }
 
   function shiftCalendar(delta: number): void {
     setCalendarMonth((prev) => {
@@ -566,7 +1318,7 @@ function App() {
   }
 
   async function runAction(action: ActionKey, url: string, body?: Record<string, unknown>) {
-    const startedAt = Date.now()
+    const startedAt = actionClock()
     try {
       setBusy(action)
       setBusyStartedAt(startedAt)
@@ -587,15 +1339,18 @@ function App() {
           current ? { ...current, latestReport: data.markdown, reportTags: data.reportTags ?? [] } : current,
         )
       }
-      setActionResult(describeActionResult(action, data))
-      setMessage(actionText[action] ?? '操作完成')
-      setToast({ kind: 'success', text: `${actionText[action] ?? '操作完成'} · 耗时 ${formatElapsed(Date.now() - startedAt)}` })
+      const resultView = describeActionResult(action, data)
+      setActionResult(resultView)
+      setMessage(resultView.title)
+      setToast({ kind: 'success', text: `${resultView.title} · 耗时 ${formatElapsed(actionClock() - startedAt)}` })
       await loadStatus()
+      return true
     } catch (error) {
       const detail = error instanceof Error ? error.message : '操作失败'
       setActionError(detail)
       setMessage('操作失败')
       setToast({ kind: 'error', text: `操作失败：${detail}` })
+      return false
     } finally {
       setBusy(null)
       setBusyStartedAt(null)
@@ -604,12 +1359,31 @@ function App() {
 
   const isWeeklyTab = activeTab === 'weekly'
   useEffect(() => {
+    if (activeTab !== 'settings') return
+    fetch('/api/run-health')
+      .then((response) => response.ok ? response.json() : null)
+      .then((data: { runs: DailyRunHealth[] } | null) => setRunHealth(data?.runs ?? []))
+      .catch(() => setRunHealth([]))
+  }, [activeTab])
+  useEffect(() => {
+    if (activeTab !== 'settings') return
+    void Promise.resolve().then(() => loadDailyBackups(backupDate)).catch(() => setDailyBackups([]))
+    void Promise.resolve().then(() => loadProjectAttribution(backupDate)).catch(() => undefined)
+  }, [activeTab, backupDate])
+  useEffect(() => {
+    if (activeTab !== 'reports') return
+    void loadManualEntries(manualDraft.date).catch(() => setManualEntries([]))
+  }, [activeTab, manualDraft.date])
+  useEffect(() => {
     if (!isWeeklyTab) {
       return
     }
     let active = true
     void (async () => {
       try {
+        if (active) {
+          setWeeklyLoading(true)
+        }
         void fetch('/api/okr')
           .then((res) => (res.ok ? res.json() : null))
           .then((data: { okr: OkrData | null } | null) => {
@@ -628,6 +1402,10 @@ function App() {
         }
       } catch {
         // 周报列表加载失败不影响其他页面
+      } finally {
+        if (active) {
+          setWeeklyLoading(false)
+        }
       }
     })()
     return () => {
@@ -641,7 +1419,7 @@ function App() {
       return
     }
     const timer = setInterval(() => {
-      setBusyElapsed(Math.floor((Date.now() - busyStartedAt) / 1000))
+      setBusyElapsed(Math.floor((performance.now() - busyStartedAt) / 1000))
     }, 1000)
     return () => clearInterval(timer)
   }, [busyStartedAt])
@@ -710,12 +1488,12 @@ function App() {
     }
     function onKeyDown(event: KeyboardEvent) {
       if (event.key === 'Escape') {
-        setEditing(null)
+        closeReportEditor()
       }
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [editing])
+  }, [editing, closeReportEditor])
 
   useEffect(() => {
     let active = true
@@ -730,7 +1508,7 @@ function App() {
           setStatus(data)
           setMessage('状态已加载')
         }
-        await Promise.all([loadKbDashboard(), loadDiscoveryDashboard()])
+        await loadDiscoveryDashboard()
       } catch {
         if (active && attempt < 5) {
           window.setTimeout(() => void loadInitial(attempt + 1), 500)
@@ -746,10 +1524,10 @@ function App() {
   }, [])
 
   return (
-    <main className="shell">
+    <main className={activeTab === 'learning' ? 'shell learningShell' : 'shell'}>
       <section className="topbar">
         <div>
-          <p className="eyebrow">Daily Code Agent</p>
+          <p className="eyebrow">研发工作台</p>
           <h1>研发日报工作台</h1>
         </div>
         <nav className="viewTabs" aria-label="页面分区">
@@ -775,14 +1553,7 @@ function App() {
             OKR
           </button>
           <button
-            className={activeTab === 'agent' ? 'active' : ''}
-            type="button"
-            onClick={() => setActiveTab('agent')}
-          >
-            Agent
-          </button>
-          <button
-            className={activeTab === 'discoveries' ? 'active' : ''}
+            className={`secondaryTab ${activeTab === 'discoveries' ? 'active' : ''}`}
             type="button"
             onClick={() => setActiveTab('discoveries')}
           >
@@ -803,19 +1574,34 @@ function App() {
           >
             设置
           </button>
+          <button
+            className={`secondaryTab ${activeTab === 'learning' ? 'active' : ''}`}
+            type="button"
+            onClick={() => setActiveTab('learning')}
+          >
+            Agent 学习
+            <BookOpen size={13} />
+          </button>
         </nav>
         <button className="iconButton" type="button" onClick={refresh} aria-label="刷新状态" title="刷新状态">
           <RefreshCw size={18} />
         </button>
       </section>
 
+      {activeTab === 'learning' ? <AgentLearning onPromoteOutcome={promoteLearningOutcome} /> : null}
+
       {activeTab === 'reports' ? (
-      <section className="workspace">
+      <section className={`workspace${sidebarCollapsed ? ' sidebarCollapsed' : ''}`}>
         <aside className="panel controls">
-          <div className="panelHeader">
-            <h2>操作</h2>
-            <span>{message}</span>
+          <div className="panelHeader sidebarHeader">
+            {!sidebarCollapsed ? <h2>操作</h2> : null}
+            {!sidebarCollapsed ? <span>{message}</span> : null}
+            <button type="button" className="sidebarToggle" aria-label={sidebarCollapsed ? '展开侧边栏' : '收起侧边栏'} aria-expanded={!sidebarCollapsed} aria-controls="report-sidebar-body" onClick={() => setSidebarCollapsed((value) => !value)} title={sidebarCollapsed ? '展开侧边栏' : '收起侧边栏'}>
+              {sidebarCollapsed ? <ChevronRight size={18} /> : <ChevronLeft size={18} />}
+            </button>
           </div>
+
+          <div id="report-sidebar-body" hidden={sidebarCollapsed}>
 
           <section className="sideBlock monthBlock" aria-label="时间导航">
             <div className="sideTitle">
@@ -847,23 +1633,98 @@ function App() {
                 <span>定时</span>
               </div>
             </div>
-            <div className="dateDots" aria-label="日报日期">
-              {monthSummary.days.map((day) => (
-                <button
-                  className={`dateDot ${day.hasReport ? 'hasReport' : ''} ${day.date === selectedCalendarDate ? 'selected' : ''}`}
-                  type="button"
-                  key={day.date}
-                  onClick={() => day.hasReport && setSelectedCalendarDate(day.date === selectedCalendarDate ? null : day.date)}
-                  title={day.hasReport ? `${day.date}：${day.itemCount} 项 / ${formatTokenCompact(day.tokenCount)} token` : day.date}
-                  aria-label={`查看 ${day.date} 日报`}
-                >
-                  <span className="dateDotDay">{Number(day.date.slice(-2))}</span>
-                  {day.hasReport ? (
-                    <span className="dateDotStats">
-                      <i>{formatTokenCompact(day.tokenCount)}</i>
-                    </span>
+            <section className="projectTokenSummary" aria-label="本月项目 token">
+              <div className="projectTokenSummaryHeader">
+                <strong>项目归属 token {formatTokenCompact(monthSummary.projectTokenTotal)}</strong>
+                <span>本月</span>
+              </div>
+              <p className="projectTokenScope">来自已采集的会话记录，含未归类；与日卡片“工具总用量”来源不同，不能直接相减或计算覆盖率。</p>
+              {monthSummary.projectTokens.length ? (
+                <>
+                  <div className="projectTokenList">
+                    {(showAllProjectTokens ? monthSummary.projectTokens : monthSummary.projectTokens.slice(0, 6)).map((item) => (
+                      <div className="projectTokenRow" key={item.project}>
+                        <span title={item.project}>{item.project}</span>
+                        <div className="projectTokenTrack">
+                          <i style={{ width: `${Math.max(4, Math.round((item.tokens / monthSummary.projectTokenMax) * 100))}%` }} />
+                        </div>
+                        <b>{formatTokenCompact(item.tokens)}</b>
+                      </div>
+                    ))}
+                  </div>
+                  {monthSummary.projectTokens.length > 6 ? (
+                    <button
+                      type="button"
+                      className="projectTokenToggle"
+                      aria-expanded={showAllProjectTokens}
+                      onClick={() => setShowAllProjectTokens((current) => !current)}
+                    >
+                      {showAllProjectTokens ? '收起项目' : `展开全部 ${monthSummary.projectTokens.length} 个项目`}
+                    </button>
                   ) : null}
-                </button>
+                </>
+              ) : (
+                <p className="projectTokenEmpty">本月暂无可归属的 token 记录</p>
+              )}
+            </section>
+            <div className="calendarWeekdays" aria-hidden="true">
+              <span>一</span>
+              <span>二</span>
+              <span>三</span>
+              <span>四</span>
+              <span>五</span>
+              <span className="weekendLabel">周末</span>
+            </div>
+            <div className="dateDots" aria-label="日报日期">
+              {calendarWeeks.map((week, weekIndex) => (
+                <div className="calendarWeek" key={`calendar-week-${weekIndex}`}>
+                  {week.map((cell) => {
+                    if (cell.isWeekend) {
+                      const weekendHasReport = cell.days.some((day) => day.hasReport)
+                      return (
+                        <div className={`weekendCell ${weekendHasReport ? 'hasReport' : ''}`} key={cell.key}>
+                          <div className="weekendDays">
+                            {cell.days.length ? (
+                              cell.days.map((day) => (
+                                <button
+                                  className={`weekendDateButton ${day.hasReport ? 'hasReport' : ''} ${day.date === selectedCalendarDate ? 'selected' : ''}`}
+                                  type="button"
+                                  key={day.date}
+                                  onClick={() => day.hasReport && setSelectedCalendarDate(day.date === selectedCalendarDate ? null : day.date)}
+                                  title={day.hasReport ? `${day.date}：${day.itemCount} 项 / ${day.tokenLabel}` : day.date}
+                                  aria-label={`查看 ${day.date} 日报`}
+                                >
+                                  <strong>{Number(day.date.slice(-2))}</strong>
+                                  {day.hasReport ? <i className="calendarActivity" aria-hidden="true" /> : null}
+                                </button>
+                              ))
+                            ) : (
+                              <span className="weekendEmpty">—</span>
+                            )}
+                          </div>
+                        </div>
+                      )
+                    }
+
+                    const day = cell.days[0]
+                    if (!day) {
+                      return <span className="calendarSpacer" key={cell.key} aria-hidden="true" />
+                    }
+                    return (
+                      <button
+                        className={`dateDot ${day.hasReport ? 'hasReport' : ''} ${day.date === selectedCalendarDate ? 'selected' : ''}`}
+                        type="button"
+                        key={cell.key}
+                        onClick={() => day.hasReport && setSelectedCalendarDate(day.date === selectedCalendarDate ? null : day.date)}
+                        title={day.hasReport ? `${day.date}：${day.itemCount} 项 / ${day.tokenLabel}` : day.date}
+                        aria-label={`查看 ${day.date} 日报`}
+                      >
+                        <span className="dateDotDay">{Number(day.date.slice(-2))}</span>
+                        {day.hasReport ? <i className="calendarActivity" aria-hidden="true" /> : null}
+                      </button>
+                    )
+                  })}
+                </div>
               ))}
             </div>
             {selectedCalendarDate ? (
@@ -884,9 +1745,9 @@ function App() {
                   <button
                     className="projectLink"
                     type="button"
-                    onClick={() => askAgent(`${project.name} 最近做了什么`)}
-                    aria-label={`询问 ${project.name} 日报`}
-                    title="询问项目"
+                    onClick={() => { setSelectedProject(project.name); setProjectScope('all') }}
+                    aria-label={`筛选 ${project.name} 日报`}
+                    title="筛选项目日报"
                   >
                     <span>{project.name}</span>
                     {project.category === 'personal' ? <i className="projectCategoryTag">个人</i> : null}
@@ -904,66 +1765,37 @@ function App() {
             ) : null}
           </div>
 
-          <section className="qaPanel" aria-label="实时问答记录">
-            <div className="qaPanelHeader">
-              <div>
-                <h2>实时问答记录</h2>
-                <span>{status?.qaRecordsSummary?.date ?? '今日'}</span>
-              </div>
-              <button type="button" onClick={refreshQaRecords} disabled={Boolean(busy)} title="刷新问答记录">
-                <RefreshCw size={14} />
-                {busy === 'qa-records' ? '刷新中' : '刷新'}
-              </button>
-            </div>
-            <div className="qaStats">
-              <div>
-                <strong>{status?.qaRecordsSummary?.usefulRecords ?? 0}</strong>
-                <span>有效问答</span>
-              </div>
-              <div>
-                <strong>{formatQaToolTokens(status?.qaRecordsSummary, 'codex')}</strong>
-                <span>Codex</span>
-              </div>
-              <div>
-                <strong>{formatQaToolTokens(status?.qaRecordsSummary, 'claude-code')}</strong>
-                <span>Claude</span>
-              </div>
-              <div>
-                <strong>{formatQaToolTokens(status?.qaRecordsSummary, 'opencode')}</strong>
-                <span>opencode</span>
-              </div>
-            </div>
-            <div className="qaRecentList">
-              {(status?.qaRecordsSummary?.recentUsefulRecords ?? []).slice(0, 4).map((record) => (
-                <article className="qaRecentItem" key={record.id}>
-                  <div>
-                    <span>{record.tool}</span>
-                    <time>{formatTime(record.endedAt)}</time>
-                    <b>{formatTokenCompact(record.tokenUsage.allTokens)}</b>
-                  </div>
-                  <p>{record.assistantSummary}</p>
-                </article>
-              ))}
-              {status?.qaRecordsSummary?.recentUsefulRecords.length ? null : (
-                <div className="qaEmpty">
-                  <MessageSquareText size={14} />
-                  <span>暂无有效问答</span>
-                </div>
-              )}
-            </div>
-          </section>
           <button type="button" onClick={() => runAction('report', '/api/report/generate')} disabled={Boolean(busy)}>
             <Play size={17} className={busy === 'report' ? 'spinIcon' : ''} />
             {busy === 'report' ? `正在生成日报 · ${formatElapsed(busyElapsed * 1000)}` : '生成今日日报'}
-          </button>
-          <button type="button" onClick={() => runAction('current', '/api/current/update')} disabled={Boolean(busy)}>
-            <ScanLine size={17} className={busy === 'current' ? 'spinIcon' : ''} />
-            {busy === 'current' ? `正在更新当前任务 · ${formatElapsed(busyElapsed * 1000)}` : '更新当前任务'}
           </button>
           <button type="button" onClick={() => runAction('tokens', '/api/tokens/update')} disabled={Boolean(busy)}>
             <RefreshCw size={17} className={busy === 'tokens' ? 'spinIcon' : ''} />
             {busy === 'tokens' ? `正在更新 token · ${formatElapsed(busyElapsed * 1000)}` : '更新 token'}
           </button>
+          <details className="manualWorkPanel" open={manualPanelOpen} onToggle={(event) => setManualPanelOpen(event.currentTarget.open)}>
+            <summary><ChevronRight size={17} />补记非代码工作</summary>
+            <div className="manualWorkFields">
+            <p>会议、方案、沟通和验收可人工补记；保存后会纳入日报，周末也可记录。</p>
+            <label>日期<input type="date" value={manualDraft.date} onChange={(event) => setManualDraft({ ...manualDraft, date: event.target.value })} disabled={Boolean(manualEditingId)} /></label>
+            <label>项目<input list="manual-projects" value={manualDraft.project} onChange={(event) => {
+              const project = status?.projects.find((item) => item.name === event.target.value)
+              setManualDraft({ ...manualDraft, project: event.target.value, category: project?.category ?? manualDraft.category })
+            }} placeholder="项目名" /></label>
+            <datalist id="manual-projects">{status?.projects.map((project) => <option value={project.name} key={project.path} />)}</datalist>
+            <label>归属<select value={manualDraft.category} onChange={(event) => setManualDraft({ ...manualDraft, category: event.target.value as ProjectCategory })}><option value="work">公司</option><option value="personal">个人</option></select></label>
+            <label>事项标题<input value={manualDraft.requirement} onChange={(event) => setManualDraft({ ...manualDraft, requirement: event.target.value })} placeholder="例如：完成方案评审" /></label>
+            <label>实际进展<textarea value={manualDraft.progress} onChange={(event) => setManualDraft({ ...manualDraft, progress: event.target.value })} placeholder="写已发生的工作和结果" /></label>
+            <label>产出（可选）<input value={manualDraft.produced} onChange={(event) => setManualDraft({ ...manualDraft, produced: event.target.value })} /></label>
+            <label>参考链接（可选）<input value={manualDraft.referenceUrl} onChange={(event) => setManualDraft({ ...manualDraft, referenceUrl: event.target.value })} placeholder="https://…" /></label>
+            <label><input type="checkbox" checked={manualDraft.importance === 'high'} onChange={(event) => setManualDraft({ ...manualDraft, importance: event.target.checked ? 'high' : 'normal' })} /> 今日重点</label>
+            <button type="button" onClick={() => void submitManualWork()} disabled={Boolean(busy) || !manualDraft.project.trim() || !manualDraft.requirement.trim() || !manualDraft.progress.trim()}>
+              {busy === 'manual-work' ? '正在保存并生成…' : manualEditingId ? '保存修改并更新日报' : '保存并加入日报'}
+            </button>
+            {manualEditingId ? <button type="button" onClick={() => { setManualEditingId(null); setManualDraft((current) => ({ ...current, requirement: '', progress: '', produced: '', referenceUrl: '' })) }}>取消修改</button> : null}
+            {manualEntries.length ? <div className="manualEntries"><strong>本日已补记 {manualEntries.length} 项</strong>{manualEntries.map((entry) => <div key={entry.id}><span>{entry.requirement}</span><button type="button" onClick={() => { setManualEditingId(entry.id); setManualDraft({ date: entry.date, project: entry.project, category: entry.category, requirement: entry.requirement, progress: entry.progress, produced: entry.produced ?? '', referenceUrl: entry.referenceUrl ?? '', importance: entry.importance }) }}>修改</button><button type="button" onClick={() => void removeManualEntry(entry)} disabled={Boolean(busy)}>删除</button></div>)}</div> : null}
+            </div>
+          </details>
           {busy && ACTION_RUNNING_HINTS[busy] ? (
             <p className="runningHint" aria-live="polite">
               <RefreshCw size={13} className="spinIcon" />
@@ -997,32 +1829,45 @@ function App() {
             </section>
           ) : null}
 
+          </div>
+
         </aside>
 
         <section className="reportBoard">
-          <section className="answerStrip panel" aria-label="日报问答结果">
-            <strong>日报 Agent</strong>
-            <p>卡片保持稳定展示；需要追问、查知识库或修改日报时，进入独立 Agent 页面处理。</p>
-            <div className="scopeSwitch" role="group" aria-label="日报展示范围">
-              {(['all', 'work', 'personal'] as const).map((scope) => (
-                <button
-                  key={scope}
-                  type="button"
-                  className={projectScope === scope ? 'active' : ''}
-                  aria-pressed={projectScope === scope}
-                  onClick={() => setProjectScope(scope)}
-                >
-                  {PROJECT_SCOPE_LABELS[scope]}
-                </button>
-              ))}
+          <section className="todayOverview panel" aria-label="今日状态">
+            <div><strong>今天 · {todayKey}</strong><span>{todayReport ? `日报${formatReportStatus(todayReport.status ?? 'pending')}${todayReport.candidateMarkdown ? ' · 有待审生成版本' : ''}` : '尚无日报'}</span></div>
+            <button type="button" onClick={() => todayReport ? void openReportDetail(todayReport) : void runAction('report', '/api/report/generate')} disabled={Boolean(busy)}>{todayReport ? '查看今日' : '生成今日'}</button>
+          </section>
+          <section className="reportToolbar" aria-label="日报筛选">
+            <div className="reportToolbarMain">
+              <label className="reportHistorySearch"><Search size={16} /><input value={reportQuery} onChange={(event) => { setReportQuery(event.target.value); setSelectedCalendarDate(null) }} placeholder="搜索全部历史日报" aria-label="搜索全部历史日报" /></label>
+              <div className="scopeSwitch" role="group" aria-label="日报展示范围">
+                {(['all', 'work', 'personal'] as const).map((scope) => (
+                  <button
+                    key={scope}
+                    type="button"
+                    className={projectScope === scope ? 'active' : ''}
+                    aria-pressed={projectScope === scope}
+                    onClick={() => { setProjectScope(scope); setSelectedProject(null) }}
+                  >
+                    {PROJECT_SCOPE_LABELS[scope]}
+                  </button>
+                ))}
+              </div>
+              <button type="button" className="reportFilterToggle" aria-expanded={showReportFilters} aria-controls="report-history-filters" onClick={() => setShowReportFilters((value) => !value)}>
+                筛选{reportDateFrom || reportDateTo || reportStatusFilter !== 'all' ? ' · 已启用' : ''}
+              </button>
             </div>
-            <button type="button" onClick={() => setActiveTab('agent')}>
-              <MessageSquareText size={14} />
-              打开 Agent
-            </button>
+            {showReportFilters ? <div className="reportHistoryFilters" id="report-history-filters" role="group" aria-label="历史日报筛选">
+              <label>开始日期 <input type="date" value={reportDateFrom} max={reportDateTo || undefined} onChange={(event) => { setReportDateFrom(event.target.value); setSelectedCalendarDate(null) }} /></label>
+              <label>结束日期 <input type="date" value={reportDateTo} min={reportDateFrom || undefined} onChange={(event) => { setReportDateTo(event.target.value); setSelectedCalendarDate(null) }} /></label>
+              <label>确认状态 <select value={reportStatusFilter} onChange={(event) => setReportStatusFilter(event.target.value as ReportStatus | 'all')}><option value="all">全部状态</option><option value="pending">待确认</option><option value="confirmed">已确认</option><option value="rewrite">需重写</option></select></label>
+              {(reportDateFrom || reportDateTo || reportStatusFilter !== 'all') ? <button type="button" onClick={() => { setReportDateFrom(''); setReportDateTo(''); setReportStatusFilter('all') }}>清除筛选</button> : null}
+            </div> : null}
+            {selectedProject ? <button type="button" className="selectedProjectFilter" onClick={() => setSelectedProject(null)}>项目：{selectedProject} × 清除</button> : null}
           </section>
           <Masonry
-            breakpointCols={{ default: 3, 1100: 2, 720: 1 }}
+            breakpointCols={{ default: 4, 820: 2, 560: 1 }}
             className="masonry"
             columnClassName="masonryColumn"
           >
@@ -1032,7 +1877,15 @@ function App() {
                   className="dayCard panel"
                   data-report-date={dailyReport.date}
                   key={dailyReport.date}
+                  role="button"
+                  tabIndex={0}
                   onClick={() => void openReportDetail(dailyReport)}
+                  onKeyDown={(event) => {
+                    if (event.key === 'Enter' || event.key === ' ') {
+                      event.preventDefault()
+                      void openReportDetail(dailyReport)
+                    }
+                  }}
                   aria-label={`查看 ${dailyReport.date} 日报详情`}
                 >
                   <header className="dayCardHeader">
@@ -1048,7 +1901,7 @@ function App() {
                       translate="no"
                     >
                       {totalItems} 项
-                      {dailyReport.tokenUsage ? ` / ${formatDailyTokenCount(dailyReport.tokenUsage)}` : ''}
+                      {dailyReport.tokenUsage ? ` · ${formatDailyTokenCount(dailyReport.tokenUsage)}` : ''}
                     </span>
                   </header>
                   <div className="dayTags">
@@ -1066,19 +1919,24 @@ function App() {
                     {groups.map((group) => (
                       <section className="reportProjectGroup" key={`${dailyReport.date}-${group.project}`}>
                         <h3 className="reportProjectTitle">
-                          <span>{group.project}</span>
-                          {status?.projectSystems?.[group.project] ? (
-                            <i className="projectSystemTag">{status.projectSystems[group.project]}</i>
-                          ) : null}
-                          {group.category === 'personal' ? <i className="projectCategoryTag">个人</i> : null}
-                          <span className="reportProjectCount">{group.items.length} 项</span>
+                          <span className="reportProjectIdentity">
+                            <span className="reportProjectName" title={group.project}>{group.project}</span>
+                            {status?.projectSystems?.[group.project] ? (
+                              <i className="projectSystemTag">{status.projectSystems[group.project]}</i>
+                            ) : null}
+                            {group.category === 'personal' ? <i className="projectCategoryTag">个人</i> : group.category === 'unknown' ? <i className="projectCategoryTag">待归类</i> : null}
+                          </span>
+                          <span className="reportProjectCount">{group.items.length} 项{group.tokenCount ? ` · ${formatTokenCompact(group.tokenCount)} token` : ''}</span>
                         </h3>
                         <ul className="reportRequirementList">
-                          {group.items.map((item, index) => (
-                            <li key={`${dailyReport.date}-${group.project}-${item.requirement}-${index}`}>
-                              {stripImportanceMark(item.requirement)}
-                            </li>
-                          ))}
+                          {group.items.map((item, index) => {
+                            const requirement = stripImportanceMark(item.requirement)
+                            return (
+                              <li key={`${dailyReport.date}-${group.project}-${item.requirement}-${index}`} title={requirement}>
+                                {requirement}
+                              </li>
+                            )
+                          })}
                         </ul>
                       </section>
                     ))}
@@ -1102,9 +1960,11 @@ function App() {
           <aside className="panel weeklyList" aria-label="周报列表">
             <div className="panelHeader">
               <h2>周报</h2>
-              <span>{weeklyReports.length} 份</span>
+              <span>{weeklyLoading && !weeklyReports.length ? '加载中' : `${weeklyReports.length} 份`}</span>
             </div>
-            {weeklyReports.length ? (
+            {!weeklyReports.length && weeklyLoading ? (
+              <p className="weeklyEmpty" role="status">正在加载周报列表…</p>
+            ) : weeklyReports.length ? (
               <ul>
                 {weeklyReports.map((report) => {
                   const activeFrom = selectedWeeklyFrom ?? weeklyReports[0].from
@@ -1113,7 +1973,7 @@ function App() {
                       <button
                         type="button"
                         className={activeFrom === report.from ? 'active' : ''}
-                        onClick={() => setSelectedWeeklyFrom(report.from)}
+                        onClick={() => { if (closeWeeklyEditor()) { setSelectedWeeklyFrom(report.from); setWeeklySharePreview(null) } }}
                       >
                         <strong>
                           {report.from.slice(5).replace('-', '/')} ~ {report.to.slice(5).replace('-', '/')}
@@ -1133,7 +1993,7 @@ function App() {
           {(() => {
             const current = weeklyReports.find((report) => report.from === (selectedWeeklyFrom ?? weeklyReports[0]?.from))
             const maxDays = Math.max(1, ...(current?.systemStats.map((stat) => stat.days) ?? []))
-            const chartGroup = (category: 'work' | 'personal') => {
+            const chartGroup = (category: StatsCategory) => {
               const rows = (current?.systemStats ?? []).filter((stat) => stat.category === category)
               if (!rows.length) {
                 return null
@@ -1141,11 +2001,11 @@ function App() {
               return (
                 <div className="chartGroup" key={category}>
                   <h3>
-                    {category === 'work' ? '公司' : '个人'}
+                    {category === 'work' ? '公司' : category === 'personal' ? '个人' : '未归类'}
                     <span>{current?.categoryDays[category]} 天</span>
                   </h3>
                   {rows.map((stat) => (
-                    <div className="chartRow" key={stat.system}>
+                    <div className="chartRow" key={`${category}-${stat.system}`}>
                       <span className="chartLabel">{stat.system}</span>
                       <div className="chartTrack">
                         <div
@@ -1163,12 +2023,57 @@ function App() {
               <>
                 <article className="panel weeklyArticle">
                   {current ? (
-                    <ReactMarkdown>{stripDistributionSection(current.markdown)}</ReactMarkdown>
+                    <>
+                      <div className="weeklyActions">
+                        <span>{formatReportStatus(current.status ?? 'pending')}</span>
+                        <button type="button" onClick={() => void openWeeklyEditor(current)}>编辑/版本</button>
+                        <label><input type="checkbox" checked={weeklyConfirmedOnly} onChange={(event) => setWeeklyConfirmedOnly(event.target.checked)} /> 仅用已确认日报</label>
+                        <button type="button" onClick={() => void regenerateWeekly(current)} disabled={Boolean(busy)}>重生成周报</button>
+                        <button type="button" onClick={() => void previewWeeklyShare(current, 'work')} disabled={Boolean(busy)}>公司汇报预览</button>
+                        <button type="button" onClick={() => void previewWeeklyShare(current, 'personal')} disabled={Boolean(busy)}>个人复盘预览</button>
+                        <button type="button" onClick={() => setWeeklySharePreview({ from: current.from, to: current.to, scope: 'raw', text: current.markdown, markdown: current.markdown, sources: [], omitted: [] })}>周报原文预览</button>
+                      </div>
+                      {weeklySharePreview?.from === current.from ? (
+                        <section className="weeklySharePreview" aria-label="周报复制预览">
+                          <p>{weeklySharePreview.scope === 'work' ? '公司稿以已确认日报正文为内容依据，并按来源校验项目边界；请核对事实与措辞。' : weeklySharePreview.scope === 'personal' ? '个人稿以本周日报正文为内容依据，并按来源校验项目边界；未确认日报请自行复核。' : '原文可能混有公司、个人与未确认内容，复制前请逐条核对。'}</p>
+                          {weeklySharePreview.omitted.length ? <p>有 {weeklySharePreview.omitted.length} 条正文事项因来源无法核验而未自动纳入：{weeklySharePreview.omitted.join('；')}</p> : null}
+                          <textarea value={weeklySharePreview.text} onChange={(event) => setWeeklySharePreview({ ...weeklySharePreview, text: event.target.value })} aria-label="可编辑的周报正文" />
+                          <button type="button" onClick={() => void copyWeeklyShare()}>复制预览正文</button>
+                        </section>
+                      ) : null}
+                      {weeklyEditing?.from === current.from ? (
+                        <section className="weeklyEditor">
+                          <div className="weeklyActions">
+                            {(['pending', 'confirmed', 'rewrite'] as const).map((reportStatus) => (
+                              <button type="button" key={reportStatus} className={(current.status ?? 'pending') === reportStatus ? 'active' : ''} disabled={Boolean(busy)} onClick={() => void mutateWeeklyRevision(current, 'status', { status: reportStatus })}>{formatReportStatus(reportStatus)}</button>
+                            ))}
+                          </div>
+                          {current.candidateMarkdown ? (
+                            <div className="weeklyCandidate">
+                              <strong>新生成周报待审，当前正文已保留</strong>
+                              <div className="candidateComparison"><div><strong>当前版本</strong><pre>{current.markdown}</pre></div><div><strong>候选版本</strong><pre>{current.candidateMarkdown}</pre></div></div>
+                              <button type="button" disabled={Boolean(busy)} onClick={() => void mutateWeeklyRevision(current, 'apply-candidate', {})}>采用候选版本</button>
+                            </div>
+                          ) : null}
+                          <textarea value={weeklyEditing.markdown} onChange={(event) => { weeklyDraftChangeSeq.current += 1; setWeeklySharePreview(null); setWeeklyEditing({ ...weeklyEditing, markdown: event.target.value }) }} disabled={Boolean(busy)} aria-label="编辑周报 Markdown" />
+                          <div className="weeklyActions"><button type="button" onClick={() => void saveWeeklyEditor()} disabled={Boolean(busy)}>保存周报</button><button type="button" onClick={closeWeeklyEditor}>取消编辑</button></div>
+                          {weeklyRevision?.history.length ? <details><summary>版本记录（{weeklyRevision.history.length}）</summary><div className="revisionList">{[...weeklyRevision.history].reverse().map((revision) => <div key={revision.version}><span>版本 {revision.version} · {formatReportRevisionSource(revision.source)}</span><button type="button" disabled={Boolean(busy) || revision.markdown === current.markdown} onClick={() => void mutateWeeklyRevision(current, 'restore', { restoreVersion: revision.version })}>恢复</button></div>)}</div></details> : null}
+                          {actionError ? <p className="editorError" role="alert">{actionError}</p> : null}
+                        </section>
+                      ) : null}
+                      <ReactMarkdown>{stripDistributionSection(current.markdown)}</ReactMarkdown>
+                    </>
                   ) : (
                     <p className="weeklyEmpty">选择左侧一份周报查看。</p>
                   )}
                 </article>
                 <div className="weeklySide">
+                  {current ? (
+                    <aside className="panel weeklyChart" aria-label="周报日报覆盖情况">
+                      <div className="panelHeader"><h2>日报覆盖情况</h2></div>
+                      <div className="runHealthList">{buildWeeklyCoverage(current, status?.reports ?? [], todayKey).map((day) => <div key={day.date}><strong>{day.date.slice(5)}</strong><span>{day.status}</span></div>)}</div>
+                    </aside>
+                  ) : null}
                   {okr ? (
                     <aside className="panel okrPanel" aria-label="季度 OKR">
                       <div className="panelHeader">
@@ -1194,12 +2099,12 @@ function App() {
                       ))}
                     </aside>
                   ) : null}
-                  <aside className="panel weeklyChart" aria-label="投入分布图">
+                  <aside className="panel weeklyChart" aria-label="项目活跃天数图">
                     <div className="panelHeader">
-                      <h2>投入分布</h2>
+                      <h2>项目活跃天数</h2>
                       {current ? (
                         <span>
-                          公司 {current.categoryDays.work} 天 · 个人 {current.categoryDays.personal} 天
+                          公司 {current.categoryDays.work} 天 · 个人 {current.categoryDays.personal} 天 · 未归类 {current.categoryDays.unknown} 天
                         </span>
                       ) : null}
                     </div>
@@ -1207,6 +2112,8 @@ function App() {
                       <>
                         {chartGroup('work')}
                         {chartGroup('personal')}
+                        {chartGroup('unknown')}
+                        <p>按有日报事项或 coding 工具记录的日期计数；同一天可计入多个项目或分类，不能相加当作工时。</p>
                       </>
                     ) : (
                       <p className="weeklyEmpty">该周暂无统计数据。</p>
@@ -1306,73 +2213,11 @@ function App() {
         </section>
       ) : null}
 
-      {activeTab === 'agent' ? (
-        <section className="agentPage">
-          <section className="agentShell panel">
-            <header className="agentHeader">
-              <div>
-                <p className="eyebrow">Daily Agent</p>
-                <h2>日报 Agent</h2>
-              </div>
-              <p>持续对话、检索日报和知识库，并执行明确的日报修改动作。</p>
-            </header>
-
-            <div className="agentMessages">
-              {chatMessages.map((message) => (
-                <article className={`chatMessage ${message.role}`} key={message.id}>
-                  <ReactMarkdown>{message.content}</ReactMarkdown>
-                  {message.sources?.length ? (
-                    <div className="chatSources">
-                      {message.sources.slice(0, 6).map((source) => (
-                        <span key={`${source.type}-${source.title}`}>{source.title}</span>
-                      ))}
-                    </div>
-                  ) : null}
-                </article>
-              ))}
-            </div>
-
-            <div className="agentComposer">
-              <div className="quickQuestions">
-                {QUICK_QUESTIONS.map((question) => (
-                  <button type="button" key={question} onClick={() => void sendChatMessage(question)}>
-                    {question}
-                  </button>
-                ))}
-              </div>
-              <div className="floatingQuestionInput agentInput">
-                <MessageSquareText size={16} />
-                <input
-                  value={chatInput}
-                  onChange={(event) => setChatInput(event.target.value)}
-                  onKeyDown={(event) => {
-                    if (event.key === 'Enter' && !event.shiftKey) {
-                      event.preventDefault()
-                      void sendChatMessage()
-                    }
-                  }}
-                  placeholder="问日报 Agent：昨天我做了什么 / 16号 MasterGo / 给昨天日报追加..."
-                  aria-label="输入日报 Agent 问题"
-                />
-                {chatInput ? (
-                  <button type="button" onClick={() => setChatInput('')}>
-                    清空
-                  </button>
-                ) : null}
-                <button className="sendQuestionButton" type="button" onClick={() => void sendChatMessage()} disabled={busy === 'chat'} aria-label="发送给日报 Agent">
-                  <Send size={16} />
-                </button>
-              </div>
-            </div>
-          </section>
-        </section>
-      ) : null}
-
       {activeTab === 'discoveries' ? (
         <section className="discoveryPage">
           <section className="discoveryHero panel">
             <div>
-              <p className="eyebrow">GitHub Radar</p>
+              <p className="eyebrow">开源雷达</p>
               <h2>Agent 发现</h2>
             </div>
             <p>每天挖掘 GitHub 上值得长期跟进的 agent、skill、workflow 和 tool-use 项目，优先保留能迁移到本地研发工作流的内容。</p>
@@ -1396,7 +2241,7 @@ function App() {
                 <span>候选</span>
               </div>
               <div>
-                <strong>{discoveryItems.filter((item) => item.validity === 'high').length}</strong>
+                <strong>{activeCandidates.filter((item) => item.validity === 'high').length}</strong>
                 <span>高有效</span>
               </div>
               <div>
@@ -1404,7 +2249,7 @@ function App() {
                 <span>可迁移</span>
               </div>
               <div>
-                <strong>{discoveryItems.filter((item) => item.readmeSignals?.includes('README 不可用')).length}</strong>
+                <strong>{activeCandidates.filter((item) => item.readmeSignals?.includes('README 不可用')).length}</strong>
                 <span>README 受限</span>
               </div>
             </div>
@@ -1437,7 +2282,7 @@ function App() {
           <section className="discoveryQueue panel" aria-label="今日机选推荐">
             <div className="discoveryQueueTitle">
               <div>
-                <p className="eyebrow">Daily Picks</p>
+                <p className="eyebrow">今日机选</p>
                 <h2>今日机选推荐</h2>
               </div>
               <span>{priorityDiscoveries.length || 0} 个高有效机选候选</span>
@@ -1667,6 +2512,7 @@ function App() {
               <button type="button" onClick={() => void updateDiscoveryItemStatus(selectedDiscoveryView.id, 'ignored')}>
                 忽略
               </button>
+              <button type="button" onClick={() => promoteDiscoveryOutcome(selectedDiscoveryView)}>整理为日报事项</button>
             </footer>
           </section>
         </div>
@@ -1674,11 +2520,35 @@ function App() {
 
       {activeTab === 'knowledge' ? (
         <section className="knowledgePage">
-          <KbDashboardPanel dashboard={kbDashboard} error={kbDashboardError} />
-          <KbGovernanceQueue dashboard={kbDashboard} />
-          <KbPipelineRuns dashboard={kbDashboard} />
-          <KbApplyGuardPanel dashboard={kbDashboard} />
-          <KbHierarchyBrowser dashboard={kbDashboard} />
+          <nav className="knowledgeTabs" aria-label="知识库二级导航">
+            {([
+              ['files', '文件与知识总览'],
+              ['current', '当前知识（试点）'],
+              ['overview', '原始资料总览'],
+              ['browse', '原始资料浏览'],
+              ['governance', '原始资料治理'],
+            ] as Array<[KnowledgeTab, string]>).map(([tab, label]) => (
+              <button key={tab} type="button" className={knowledgeTab === tab ? 'active' : ''} onClick={() => {
+                setKnowledgeTab(tab)
+                if (tab === 'files') setFileRoute('')
+                if (tab !== 'current' && tab !== 'files') void loadKbDashboard()
+              }}>
+                {label}
+              </button>
+            ))}
+          </nav>
+          {knowledgeTab === 'files' ? <FileGovernanceView key={fileRoute} route={fileRoute} onKnowledge={scope => { setInitialKnowledgeScope(scope); setKnowledgeTab('current') }} /> :
+            knowledgeTab === 'current' ? <KnowledgeCurrentView initialScope={initialKnowledgeScope} /> :
+            <p role="note">原始资料用于查证历史；日常使用请查看“当前知识（试点）”，其中已应用更正和停止使用的要求。</p>}
+          {knowledgeTab === 'overview' ? <KbDashboardPanel dashboard={kbDashboard} error={kbDashboardError} /> : null}
+          {knowledgeTab === 'browse' ? <><KbGlobalSearch dashboard={kbDashboard} /><KbHierarchyBrowser dashboard={kbDashboard} /></> : null}
+          {knowledgeTab === 'governance' ? (
+            <>
+              <KbGovernanceQueue dashboard={kbDashboard} />
+              <KbPipelineRuns dashboard={kbDashboard} />
+              <KbApplyGuardPanel dashboard={kbDashboard} />
+            </>
+          ) : null}
         </section>
       ) : null}
 
@@ -1686,7 +2556,7 @@ function App() {
         <section className="settingsPage">
           <section className="settingsHero panel">
             <div>
-              <p className="eyebrow">Automation</p>
+              <p className="eyebrow">自动化</p>
               <h2>设置 / 自动化</h2>
             </div>
             <p>低频配置和后台维护动作集中在这里，日报页只服务每天的阅读、追问和编辑。</p>
@@ -1707,18 +2577,90 @@ function App() {
                   <code>{status?.config.scanRoot ?? '/Users/litianyu/code,/Users/litianyu/personal'}</code>
                 </div>
                 <div>
+                  <span>排除采集</span>
+                  <strong>{status?.config.excludedProjects?.length ? status.config.excludedProjects.join('、') : '无'}</strong>
+                </div>
+                <details className="scanPreview">
+                  <summary>预览当前扫描项目（{status?.projects.length ?? 0} 个）</summary>
+                  <p>只扫描上述根目录的直接子目录。排除项目不采集代码改动，但仍可用于归属识别；根目录以外的项目不会自动纳入。</p>
+                  <ul>{(status?.projects ?? []).map((project) => <li key={project.path}><span>{project.name} · {project.category === 'personal' ? '个人' : '公司'}{status?.config.excludedProjects?.includes(project.name) ? ' · 已排除采集' : ''}</span><code>{project.path}</code></li>)}</ul>
+                </details>
+                <div>
                   <span>日报目录</span>
                   <code>{status?.config.reportDir ?? 'reports'}</code>
                 </div>
                 <div>
-                  <span>OpenAI</span>
-                  <strong>{status?.config.llmEnabled ? '已配置' : '未配置，使用规则总结'}</strong>
+                  <span>外部汇总模型</span>
+                  <strong>{status?.config.llmEnabled ? `已配置 · ${status.config.llmModel ?? ''}` : '未配置，使用规则总结'}</strong>
                 </div>
+                <details className="scanPreview">
+                  <summary>{status?.config.llmEnabled ? '修改模型配置' : '填写模型配置（可选，让日报更像人话）'}</summary>
+                  <div className="settingsActions recoveryActions llmConfigForm">
+                    <label>API Key<input type="password" autoComplete="off" value={llmForm.apiKey ?? ''} placeholder={status?.config.llmEnabled ? '已配置，留空保持不变' : 'sk-...'} onChange={(event) => setLlmForm((current) => ({ ...current, apiKey: event.target.value }))} /></label>
+                    <label>Base URL<input value={llmForm.baseUrl ?? status?.config.llmBaseUrl ?? 'https://api.openai.com/v1'} onChange={(event) => setLlmForm((current) => ({ ...current, baseUrl: event.target.value }))} /></label>
+                    <label>Model<input value={llmForm.model ?? status?.config.llmModel ?? 'gpt-4.1-mini'} onChange={(event) => setLlmForm((current) => ({ ...current, model: event.target.value }))} /></label>
+                    <button type="button" onClick={() => void saveLlmConfig()} disabled={Boolean(busy)}>
+                      <Save size={16} />
+                      {busy === 'llm' ? '正在保存' : '保存模型配置'}
+                    </button>
+                  </div>
+                  <p>留空 API Key 也能用规则摘要；填写后立即生效并写入本机 .env（不会上传到其他地方）。</p>
+                </details>
+                <p>配置模型后，日报会发送项目名称/描述/标签、工作事项、代码或会话证据（可能含本地路径）；周报会发送本周日报正文、活跃统计和已配置的 OKR。请求发往所配置的模型服务，发送前不逐条审核敏感内容；日报文件和会话缓存保存在本机。</p>
                 <div>
                   <span>自动生成</span>
                   <strong>{status?.config.reportTime ?? '21:00'}</strong>
                 </div>
               </div>
+            </section>
+
+            <section className="settingsPanel panel">
+              <div className="settingsPanelHeader"><div><h2>运行健康</h2><span>最近 30 次日报执行</span></div><ListChecks size={16} /></div>
+              {runHealth.length ? <div className="runHealthList">{runHealth.slice(0, 10).map((run) => <div key={run.date}><strong>{run.date}</strong><span>{run.status === 'completed' ? '完成' : run.status === 'partial' ? '部分完成' : run.status === 'skipped' ? '跳过' : '失败'} · {run.itemCount} 项{run.protected ? ' · 新版本待审' : ''}</span>{run.reason ? <small className={run.status === 'skipped' ? 'runReasonMuted' : undefined} title={run.reason}>{run.reason}</small> : null}</div>)}</div> : <p>暂无执行记录。下一次生成日报后会显示结果。</p>}
+            </section>
+
+            <section className="settingsPanel panel">
+              <div className="settingsPanelHeader"><div><h2>兜底日报恢复</h2><span>按时间段重试模型汇总，最长 31 天</span></div><RefreshCw size={16} /></div>
+              <p>只处理带“规则兜底”标记、且保留原始采集记录的日报。已编辑、已确认或缺少版本记录的日报会生成待审版本，原文不会被覆盖。</p>
+              <div className="settingsActions recoveryActions">
+                <label>开始日期<input type="date" value={recoveryFrom} max={recoveryTo} onChange={(event) => { setRecoveryFrom(event.target.value); setRecoveryPreview(null); setRecoveryResults(null) }} /></label>
+                <label>结束日期<input type="date" value={recoveryTo} min={recoveryFrom} onChange={(event) => { setRecoveryTo(event.target.value); setRecoveryPreview(null); setRecoveryResults(null) }} /></label>
+                <button type="button" onClick={() => void previewRecovery()} disabled={Boolean(busy) || recoveryJob?.status === 'running'}>查看可恢复日期</button>
+              </div>
+              {recoveryPreview ? <div className="recoveryPreview" aria-live="polite">
+                <strong>可恢复 {recoveryPreview.recoverable.length} 天{recoveryPreview.recoverable.length ? `：${recoveryPreview.recoverable.join('、')}` : ''}</strong>
+                {recoveryPreview.unavailable.length ? <span>缺少原始记录 {recoveryPreview.unavailable.length} 天：{recoveryPreview.unavailable.join('、')}</span> : null}
+                {!recoveryPreview.modelEnabled ? <span>尚未配置汇总模型，暂不能执行恢复。</span> : null}
+                <button type="button" onClick={() => void runRecovery()} disabled={Boolean(busy) || recoveryJob?.status === 'running' || !recoveryPreview.modelEnabled || !recoveryPreview.recoverable.length}>恢复这 {recoveryPreview.recoverable.length} 天</button>
+              </div> : null}
+              {recoveryJob?.status === 'running' ? <p aria-live="polite">正在逐日恢复：{recoveryJob.results.length}/{recoveryJob.preview.recoverable.length} 天完成。可以离开此页，稍后返回查看结果。</p> : null}
+              {recoveryResults ? <div className="recoveryPreview" aria-live="polite">
+                <strong>恢复完成：{recoveryResults.filter((item) => item.status === 'recovered').length} 天已更新，{recoveryResults.filter((item) => item.status === 'candidate').length} 天待审，{recoveryResults.filter((item) => item.status === 'failed').length} 天失败。</strong>
+                {recoveryResults.map((item) => <span key={item.date}>{item.date} · {item.status === 'recovered' ? '已更新' : item.status === 'candidate' ? '待审版本' : item.status === 'skipped' ? '已跳过' : '失败'}{item.reason ? `：${item.reason}` : ''}</span>)}
+              </div> : null}
+              {recoveryError ? <p className="recoveryError" role="alert">{recoveryError}</p> : null}
+            </section>
+
+            <section className="settingsPanel panel">
+              <div className="settingsPanelHeader"><div><h2>日报备份</h2><span>覆盖前自动快照，可按日期恢复</span></div><Save size={16} /></div>
+              <div className="settingsActions"><input type="date" value={backupDate} onChange={(event) => { currentAttributionDate.current = event.target.value; setBackupDate(event.target.value) }} disabled={Boolean(busy)} aria-label="备份日期" /><button type="button" onClick={() => void createDailyBackup()} disabled={Boolean(busy)}>立即备份</button></div>
+              <div className="runHealthList">{dailyBackups.slice(0, 8).map((backup) => <div key={backup.id}><strong>{new Date(backup.createdAt).toLocaleString('zh-CN')}</strong><span>{backup.fileCount} 个文件</span><button type="button" onClick={() => void restoreDailyBackup(backup.id)} disabled={Boolean(busy)}>恢复此备份</button></div>)}</div>
+              {!dailyBackups.length ? <p>该日期暂无备份。</p> : null}
+            </section>
+
+            <section className="settingsPanel panel">
+              <div className="settingsPanelHeader"><div><h2>整库备份与恢复</h2><span>报告、版本、运行证据、人工事项、发现、归属规则及 OKR</span></div><Database size={16} /></div>
+              <p>导出文件包含工作正文和项目记录；环境变量与常见密钥文件不自动打包，但正文中写入的秘密仍会被导出。浏览器学习进度需单独导出。恢复只覆盖备份内文件，不删除其他文件。</p>
+              <div className="settingsActions"><button type="button" onClick={() => void exportSystemBackup()} disabled={Boolean(busy)}>导出整库备份</button><input type="file" accept=".json,application/json" aria-label="选择整库备份文件" disabled={Boolean(busy)} onChange={(event) => { const file = event.target.files?.[0]; event.target.value = ''; void previewSystemBackupFile(file) }} /></div>
+              {systemBackupInput ? <div className="runHealthList"><div><strong>{systemBackupInput.name}</strong><span>{systemBackupInput.preview.fileCount} 个文件 · {systemBackupInput.preview.changed} 个覆盖 · {systemBackupInput.preview.newFiles} 个新增</span><button type="button" onClick={() => void restoreSystemBackupFile()} disabled={Boolean(busy) || systemBackupInput.preview.changed + systemBackupInput.preview.newFiles === 0}>恢复此备份</button></div>{systemBackupInput.preview.consistency === 'unverified-safety-snapshot' ? <p>这是恢复前保存的故障态快照，报告与版本证据可能不一致；仅在需要撤销恢复时使用。</p> : null}<small title={systemBackupInput.preview.paths.join('\n')}>范围：{systemBackupInput.preview.paths.slice(0, 5).join('、')}{systemBackupInput.preview.paths.length > 5 ? ` 等 ${systemBackupInput.preview.paths.length} 个文件` : ''}</small></div> : null}
+            </section>
+
+            <section className="settingsPanel panel">
+              <div className="settingsPanelHeader"><div><h2>会话项目归属</h2><span>按上方日期更正 token 统计</span></div><FolderGit2 size={16} /></div>
+              <button type="button" onClick={() => setShowAllAttribution((value) => !value)}>{showAllAttribution ? '只看待归类/已更正' : '查看全部会话'}</button>
+              <label><input type="checkbox" checked={rememberAttributionCwd} onChange={(event) => setRememberAttributionCwd(event.target.checked)} /> 下次更正时同时记住此工作目录；仅作用于规则保存后结束、无文件改动证据且目录完全相同的会话。撤销时勾选可删除规则。</label>
+              <div className="attributionList">{(attributionView?.date === backupDate ? attributionView.records : []).filter((record) => showAllAttribution || record.project === '未归类' || record.overridden || record.ruleApplied).map((record) => <div key={record.id}><div><strong>{record.tool}</strong><small>{record.id.slice(0, 12)} · {formatTokenCompact(record.tokens)} token{record.ruleApplied ? ' · 目录规则' : ''}</small></div><span title={record.cwd}>{record.cwd ?? '无工作目录'}</span><select value={record.overridden || record.ruleApplied ? record.project : ''} onChange={(event) => void correctProjectAttribution(record.id, event.target.value || null)} disabled={Boolean(busy)} aria-label={`${record.id} 的项目归属`}><option value="">{record.overridden || record.ruleApplied ? '撤销更正' : `自动：${record.inferredProject}`}</option>{attributionView?.projects.map((project) => <option key={project.name} value={project.name}>{project.name}（{project.category === 'work' ? '公司' : '个人'}）</option>)}</select></div>)}</div>
+              {attributionView?.date !== backupDate || !attributionView.records.length ? <p>该日期暂无可更正的会话记录，可能已过缓存保留期。</p> : null}
             </section>
 
             <section className="settingsPanel panel">
@@ -1733,10 +2675,6 @@ function App() {
                 <button type="button" onClick={() => runAction('report', '/api/report/generate')} disabled={Boolean(busy)}>
                   <Play size={16} />
                   {busy === 'report' ? '正在生成日报' : '生成今日日报'}
-                </button>
-                <button type="button" onClick={() => runAction('current', '/api/current/update')} disabled={Boolean(busy)}>
-                  <ScanLine size={16} />
-                  {busy === 'current' ? '正在更新当前任务' : '更新当前任务'}
                 </button>
                 <button type="button" onClick={() => runAction('tokens', '/api/tokens/update')} disabled={Boolean(busy)}>
                   <RefreshCw size={16} />
@@ -1826,10 +2764,11 @@ function App() {
               <div className="detailHeaderActions">
                 {(['pending', 'confirmed', 'rewrite'] as ReportStatus[]).map((statusValue) => (
                   <button
-                    className={reportStatuses[editing.date] === statusValue || (!reportStatuses[editing.date] && statusValue === 'pending') ? 'active' : ''}
+                    className={(editing.status ?? 'pending') === statusValue ? 'active' : ''}
                     type="button"
                     key={statusValue}
-                    onClick={() => updateReportStatus(editing.date, statusValue)}
+                    onClick={() => void updateReportStatus(editing.date, statusValue)}
+                    disabled={Boolean(busy)}
                   >
                     {formatReportStatus(statusValue)}
                   </button>
@@ -1839,10 +2778,44 @@ function App() {
                   重生成
                 </button>
               </div>
-              <button className="iconButton" type="button" onClick={() => setEditing(null)} aria-label="关闭编辑框">
+              <button className="iconButton" type="button" onClick={closeReportEditor} aria-label="关闭编辑框">
                 <X size={18} />
               </button>
             </header>
+            {editing.candidateMarkdown ? (
+              <section className="reportCandidate">
+                <div className="detailPaneTitle"><RefreshCw size={14} /> 新生成版本待审 · 原日报已保留</div>
+                <p>请比较当前正文和新版本。采用后状态会回到“待确认”；此前版本可从版本记录找回。</p>
+                <div className="candidateComparison">
+                  <div><strong>当前正文</strong><pre>{editing.markdown}</pre></div>
+                  <div><strong>新生成版本</strong><pre>{editing.candidateMarkdown}</pre></div>
+                </div>
+                <button type="button" onClick={() => void applyReportCandidate()} disabled={Boolean(busy)}>采用新生成版本</button>
+              </section>
+            ) : null}
+            {editingRevision?.history.length ? (
+              <details className="reportRevisionHistory">
+                <summary>版本记录（{editingRevision.history.length}）</summary>
+                <div className="revisionList">
+                  {[...editingRevision.history].reverse().map((revision) => (
+                    <div key={revision.version}>
+                      <span>版本 {revision.version} · {formatReportRevisionSource(revision.source)} · {new Date(revision.updatedAt).toLocaleString('zh-CN')}</span>
+                      <button type="button" onClick={() => void restoreReportVersion(revision.version)} disabled={Boolean(busy) || revision.markdown === editing.markdown}>恢复此版本</button>
+                    </div>
+                  ))}
+                </div>
+              </details>
+            ) : null}
+            {sharePreview ? (
+              <section className="reportSharePreview">
+                <div className="detailPaneTitle"><Clipboard size={14} /> {sharePreview.scope === 'work' ? '公司汇报' : '个人复盘'}正文预览</div>
+                <p>以当前日报正文为内容依据，并用来源校验项目归属；无法可靠核验的条目不会自动纳入。</p>
+                {sharePreview.omitted.length ? <p>有 {sharePreview.omitted.length} 条正文事项因来源无法核验而未自动纳入：{sharePreview.omitted.join('；')}</p> : null}
+                <textarea value={sharePreview.text} onChange={(event) => setSharePreview({ ...sharePreview, text: event.target.value })} aria-label="可编辑的汇报正文" />
+                <button type="button" onClick={() => void copyReportShare()}>复制预览正文</button>
+              </section>
+            ) : null}
+            {actionError ? <p className="editorError" role="alert">{actionError}</p> : null}
             <div className="detailGrid">
               <section className="detailPane renderedMarkdown" aria-label="转化后的日报">
                 <div className="detailPaneTitle">
@@ -1860,7 +2833,8 @@ function App() {
                 </div>
                 <textarea
                   value={editing.markdown}
-                  onChange={(event) => setEditing({ ...editing, markdown: event.target.value })}
+                  onChange={(event) => { reportDraftChangeSeq.current += 1; setSharePreview(null); setEditing({ ...editing, markdown: event.target.value }) }}
+                  disabled={Boolean(busy)}
                   spellCheck={false}
                 />
               </section>
@@ -1868,6 +2842,17 @@ function App() {
                 <div className="detailPaneTitle">
                   <Clipboard size={14} />
                   来源证据
+                </div>
+                <div className="itemEvidenceList">
+                  {(editingRun?.items ?? []).map((item, index) => {
+                    const sources = (item.sourceIds ?? []).map((id) => editingRun?.rawItems?.find((raw) => raw.sourceId === id)).filter((raw): raw is NonNullable<typeof raw> => Boolean(raw))
+                    return <article className="itemEvidence" key={item.id ?? `${item.requirement}-${index}`}>
+                      <strong>{item.requirement ?? item.text}</strong>
+                      <small>{item.sourceLinkMethod === 'model' ? '模型关联的来源，需人工核对' : item.sourceLinkMethod === 'direct' ? '直接来源' : '尚无可验证的条目级来源'}</small>
+                      {item.id ? <select value={item.deliveryStage ?? ''} onChange={(event) => void updateItemStage(editing.date, item.id!, event.target.value as NonNullable<typeof item.deliveryStage>)} disabled={Boolean(busy)} aria-label={`${item.requirement ?? item.text} 的工作阶段`}><option value="">未标记阶段</option><option value="in_progress">进行中</option><option value="implemented">已实现</option><option value="verified">已验证</option><option value="released">已发布</option></select> : null}
+                      {sources.length ? <ul>{sources.map((source) => <li key={source.sourceId}>{source.source} · {source.files?.slice(0, 3).join('、') || source.text}</li>)}</ul> : null}
+                    </article>
+                  })}
                 </div>
                 <div className="evidenceList">
                   {buildEvidenceItems(editing, editingRun).map((item) => (
@@ -1880,7 +2865,9 @@ function App() {
               </section>
             </div>
             <footer className="editorActions">
-              <button type="button" onClick={() => setEditing(null)}>
+              <button type="button" onClick={() => previewReportShare('work')}>公司汇报预览</button>
+              <button type="button" onClick={() => previewReportShare('personal')}>个人复盘预览</button>
+              <button type="button" onClick={closeReportEditor}>
                 取消
               </button>
               <button type="button" onClick={saveEditedReport} disabled={busy === 'save-report'}>
@@ -1895,20 +2882,7 @@ function App() {
   )
 }
 
-const actionText: Record<string, string> = {
-  report: '日报已生成',
-  current: '当前任务已更新',
-  tokens: 'token 已更新',
-  profiles: '项目画像已初始化',
-  tags: '标签已提取',
-  schedule: '定时任务文件已生成',
-}
-
 export default App
-
-function createMessageId(prefix: string): string {
-  return `${prefix}-${crypto.randomUUID()}`
-}
 
 type KbHealthKey = keyof KbDashboardData['health']
 type KbDirectoryKind = 'overview' | 'project' | 'collection' | 'type' | 'health' | 'memory' | 'operations'
@@ -1981,6 +2955,53 @@ type KbDashboardSelection =
   | { kind: 'operation'; id: string }
   | { kind: 'memory'; path: string }
 
+function KbGlobalSearch({ dashboard }: { dashboard: KbDashboardData | null }) {
+  const [query, setQuery] = useState('')
+  const [collection, setCollection] = useState('')
+  const [result, setResult] = useState<{ total: number; records: KbRecordSummary[] } | null>(null)
+  const [offset, setOffset] = useState(0)
+  const [selectedId, setSelectedId] = useState<string | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const [loading, setLoading] = useState(false)
+
+  async function search(nextOffset = 0) {
+    try {
+      setLoading(true)
+      setError(null)
+      const params = new URLSearchParams({ q: query, offset: String(nextOffset) })
+      if (collection) params.set('collection', collection)
+      const response = await fetch(`/api/kb/search?${params}`)
+      const data = (await response.json()) as { total?: number; records?: KbRecordSummary[]; message?: string }
+      if (!response.ok || !data.records) throw new Error(data.message ?? `搜索失败：${response.status}`)
+      setResult({ total: data.total ?? 0, records: data.records })
+      setOffset(nextOffset)
+      setSelectedId(null)
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : '搜索失败')
+    } finally {
+      setLoading(false)
+    }
+  }
+  const selected = result?.records.find((record) => record.id === selectedId)
+  return (
+    <section className="kbGlobalSearch panel" aria-label="知识库全量搜索">
+      <div className="panelHeader"><h2>全库搜索</h2><span>覆盖全部 {dashboard?.totalRecords ?? '—'} 条记录；下方目录仅展示最近索引</span></div>
+      <div className="kbSearchControls">
+        <input value={query} onChange={(event) => setQuery(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter') void search(0) }} placeholder="搜记录正文、编号或元数据" aria-label="知识库搜索词" />
+        <select value={collection} onChange={(event) => setCollection(event.target.value)} aria-label="知识库集合"><option value="">全部集合</option>{dashboard?.collections.map((item) => <option key={item.collection} value={item.collection}>{item.collection}</option>)}</select>
+        <button type="button" onClick={() => void search(0)} disabled={loading}>搜索</button>
+      </div>
+      {error ? <p role="alert">{error}</p> : null}
+      {result ? <>
+        <p>命中 {result.total} 条 · 显示第 {result.total ? offset + 1 : 0}–{Math.min(offset + result.records.length, result.total)} 条</p>
+        <div className="kbSearchResults">{result.records.map((record) => <button type="button" key={`${record.collection}-${record.id}`} onClick={() => setSelectedId(record.id)} className={selectedId === record.id ? 'active' : ''}><strong>{record.id}</strong><span>{record.collection} · {String(record.metadata.date ?? '')}</span><small>{knowledgeListExcerpt(record.document).slice(0, 180)}</small></button>)}</div>
+        {selected ? <pre className="kbSearchDetail">{selected.document}</pre> : null}
+        <div className="kbSearchPager"><button type="button" onClick={() => void search(Math.max(0, offset - 20))} disabled={loading || offset === 0}>上一页</button><button type="button" onClick={() => void search(offset + 20)} disabled={loading || offset + 20 >= result.total}>下一页</button></div>
+      </> : null}
+    </section>
+  )
+}
+
 function KbHierarchyBrowser({ dashboard }: { dashboard: KbDashboardData | null }) {
   const nodes = useMemo(() => buildKbDirectoryNodes(dashboard), [dashboard])
   const [directoryQuery, setDirectoryQuery] = useState('')
@@ -2047,7 +3068,7 @@ function KbDirectoryPane({
   return (
     <aside className="kbDirectoryPane" aria-label="知识库目录">
       <header>
-        <p className="eyebrow">Directory</p>
+        <p className="eyebrow">目录结构</p>
         <h3>目录</h3>
       </header>
       <label className="kbPaneSearch">
@@ -2097,7 +3118,7 @@ function KbIndexPane({
     <section className="kbIndexPane" aria-label="知识库索引">
       <header>
         <div>
-          <p className="eyebrow">Index</p>
+          <p className="eyebrow">索引入口</p>
           <h3>{node.label}</h3>
         </div>
         <span>{query ? `${items.length}/${totalItems} 项` : `${items.length} 项`}</span>
@@ -2181,7 +3202,7 @@ function KbDetailPane({ item, dashboard }: { item: KbIndexItem | undefined; dash
   return (
     <section className="kbDetailPane" aria-label="知识库详情">
       <header>
-        <p className="eyebrow">Detail</p>
+        <p className="eyebrow">条目详情</p>
         <h3>{item.title}</h3>
         <span>{item.subtitle}</span>
       </header>
@@ -2294,7 +3315,7 @@ function KbGovernanceQueue({ dashboard }: { dashboard: KbDashboardData | null })
     <section className="kbGovernanceQueue panel" aria-label="知识库治理队列">
       <header className="kbGovernanceHeader">
         <div>
-          <p className="eyebrow">Review queue</p>
+          <p className="eyebrow">治理队列</p>
           <h2>治理确认队列</h2>
         </div>
         <div className="kbGovernanceSummary">
@@ -2345,7 +3366,7 @@ function KbGovernanceDetail({ item }: { item: KbGovernanceQueueItem | undefined 
   return (
     <section className="kbGovernanceDetail">
       <header>
-        <p className="eyebrow">{item.source}</p>
+        <p className="eyebrow">{formatKbGovernanceSource(item.source)}</p>
         <h3>{item.title}</h3>
       </header>
       <div className="kbDetailMeta">
@@ -2383,7 +3404,7 @@ function KbPipelineRuns({ dashboard }: { dashboard: KbDashboardData | null }) {
     <section className="kbPipelineRuns panel" aria-label="知识库治理流水线">
       <header className="kbPipelineHeader">
         <div>
-          <p className="eyebrow">Pipeline runs</p>
+          <p className="eyebrow">治理流水线</p>
           <h2>治理流水线</h2>
         </div>
         <div className="kbGovernanceSummary">
@@ -2409,7 +3430,7 @@ function KbPipelineRuns({ dashboard }: { dashboard: KbDashboardData | null }) {
       {activeStep ? (
         <section className="kbPipelineFocus">
           <div>
-            <p className="eyebrow">Current focus</p>
+            <p className="eyebrow">当前关注</p>
             <h3>{activeStep.label}</h3>
           </div>
           <p>{activeStep.next}</p>
@@ -2428,7 +3449,7 @@ function KbApplyGuardPanel({ dashboard }: { dashboard: KbDashboardData | null })
     <section className="kbApplyGuard panel" aria-label="知识库 Apply Guard">
       <header className="kbApplyGuardHeader">
         <div>
-          <p className="eyebrow">Apply guard</p>
+          <p className="eyebrow">应用护栏</p>
           <h2>审批与回滚预案</h2>
         </div>
         <div className="kbGovernanceSummary">
@@ -2501,7 +3522,7 @@ function KbDashboardPanel({ dashboard, error }: { dashboard: KbDashboardData | n
     <section className="kbDashboard panel" aria-label="知识库 Dashboard">
       <header className="kbHeader">
         <div>
-          <p className="eyebrow">hupu-kb</p>
+          <p className="eyebrow">Chroma 知识库</p>
           <h2>知识库总览</h2>
         </div>
         <div className="kbHeaderMeta">
@@ -2679,7 +3700,7 @@ function KbDashboardPanel({ dashboard, error }: { dashboard: KbDashboardData | n
                   <b>{metadataValue(record.metadata, 'project')}</b>
                 </div>
                 <strong>{record.id}</strong>
-                <p>{record.document}</p>
+                <p>{knowledgeListExcerpt(record.document)}</p>
               </button>
             ))}
           </div>
@@ -2732,7 +3753,7 @@ function KbInsightPanel({
     <section className="kbInsightPanel" aria-label="知识库详情">
       <header className="kbInsightHeader">
         <div>
-          <p className="eyebrow">Drilldown</p>
+          <p className="eyebrow">下钻明细</p>
           <h3>{getKbSelectionTitle(selection)}</h3>
         </div>
         <div className="kbInsightMeta">
@@ -2946,6 +3967,20 @@ function summarizeKbGovernanceQueue(items: KbGovernanceQueueItem[]): { highRisk:
   return {
     highRisk: items.filter((item) => item.severity === 'high' || item.severity === 'critical').length,
   }
+}
+
+function formatKbGovernanceSource(source: string): string {
+  const labels: Record<string, string> = {
+    duplicateCandidates: '重复记录',
+    metadataIssues: '元数据缺失',
+    staleCandidates: '过期候选',
+    weakRecords: '弱记录',
+    mark: '人工标记',
+    intake: '知识入库',
+    curate: '治理执行',
+    audit: '体检审计',
+  }
+  return labels[source] ?? '治理动作'
 }
 
 function formatKbGovernanceAction(action: KbGovernanceAction): string {
@@ -3212,7 +4247,7 @@ function recordToIndexItem(record: KbRecordSummary): KbIndexItem {
     kind: 'record',
     title: record.id,
     subtitle: `${record.collection} · ${metadataValue(record.metadata, 'project')} · ${metadataValue(record.metadata, 'date')}`,
-    excerpt: record.document,
+    excerpt: knowledgeListExcerpt(record.document),
     record,
   }
 }
@@ -3301,13 +4336,15 @@ function buildReportCardViews(
   categoryByName: Map<string, ProjectCategory>,
   systemsByProject: Record<string, string>,
   mergedSystems: Set<string>,
+  selectedProject: string | null = null,
 ): ReportCardView[] {
   return reports.map((dailyReport) => {
-    // 新日报的分类来自「（个人）」标题后缀；老日报无标记，用项目列表的分类兜底，未知项目按公司处理。
+    // 新日报的分类来自「（个人）」标题后缀；老日报无标记，用项目列表兜底，未知归属独立保留。
     const sections = parseDailyReport(dailyReport.markdown).filter(
-      (section) => scope === 'all' || (section.category ?? categoryByName.get(section.project) ?? 'work') === scope,
+      (section) => scope === 'all' || (section.category ?? dailyReport.projectCategories?.[section.project] ?? categoryByName.get(section.project) ?? 'unknown') === scope,
     )
     const displayItems = flattenReportSections(sections)
+      .filter((item) => !selectedProject || item.project?.split('、').map((part) => part.trim()).includes(selectedProject))
       // 工具名兜底组与文件名伪项目组不上卡片，详情弹窗仍可看到完整 markdown
       .filter((item) => !item.project || !isHiddenCardProject(item.project))
       .map(toPanelDisplayItem)
@@ -3320,16 +4357,23 @@ function buildReportCardViews(
       const system = systemsByProject[project]
       // 标记合并的体系（如 Colorbox 的多个仓库）在卡片上归成一个体系组
       const groupKey = system && mergedSystems.has(system) ? system : project
-      const category = categoryBySection.get(project) ?? categoryByName.get(project) ?? 'work'
+      const category = categoryBySection.get(project) ?? dailyReport.projectCategories?.[project] ?? categoryByName.get(project) ?? 'unknown'
       let group = groups.find((candidate) => candidate.project === groupKey)
       if (!group) {
-        group = { project: groupKey, category, items: [] }
+        group = { project: groupKey, category, items: [], tokenCount: 0, tokenProjects: new Set<string>() }
         groups.push(group)
       } else if (category === 'work' && group.category === 'personal') {
         // 合并组只要有公司项目成员就按公司展示
         group.category = 'work'
       }
       group.items.push(item)
+      for (const sourceProject of (item.project ?? project).split('、').map((name) => name.trim()).filter(Boolean)) {
+        if (group.tokenProjects.has(sourceProject)) {
+          continue
+        }
+        group.tokenCount += dailyReport.projectTokenUsage?.[sourceProject]?.allTokens ?? 0
+        group.tokenProjects.add(sourceProject)
+      }
     }
     return {
       dailyReport,
@@ -3339,14 +4383,15 @@ function buildReportCardViews(
   })
 }
 
-
-function readStoredReportStatuses(): Record<string, ReportStatus> {
-  try {
-    const parsed = JSON.parse(window.localStorage.getItem('daily-code-agent.report-statuses') ?? '{}') as Record<string, ReportStatus>
-    return parsed && typeof parsed === 'object' ? parsed : {}
-  } catch {
-    return {}
+function buildWeeklyCoverage(weekly: WeeklyReportRecord, reports: DailyReportRecord[], today: string): Array<{ date: string; status: string }> {
+  const byDate = new Map(reports.map((report) => [report.date, report]))
+  const days: Array<{ date: string; status: string }> = []
+  for (let cursor = weekly.from; cursor <= weekly.to; cursor = format(addDays(new Date(`${cursor}T12:00:00`), 1), 'yyyy-MM-dd')) {
+    if (cursor > today) break
+    const report = byDate.get(cursor)
+    days.push({ date: cursor, status: report ? formatReportStatus(report.status ?? 'pending') : '缺失' })
   }
+  return days
 }
 
 function formatReportStatus(status: ReportStatus): string {
@@ -3357,6 +4402,14 @@ function formatReportStatus(status: ReportStatus): string {
     return '需重写'
   }
   return '待确认'
+}
+
+function formatReportRevisionSource(source: ReportRevisionState['history'][number]['source']): string {
+  if (source === 'manual') return '人工编辑'
+  if (source === 'generated') return '自动生成'
+  if (source === 'candidate') return '候选生成'
+  if (source === 'imported') return '历史导入'
+  return '状态调整'
 }
 
 /** 与后端 CURATED_STATUSES 对齐：这些状态属于人工沉淀的自选库。 */
@@ -3478,7 +4531,10 @@ function buildMonthSummary(
 ): {
   label: string
   reportCount: number
-  days: Array<{ date: string; hasReport: boolean; isMatched: boolean; itemCount: number; tokenCount: number }>
+  days: Array<{ date: string; hasReport: boolean; isMatched: boolean; itemCount: number; tokenCount: number; tokenLabel: string }>
+  projectTokens: Array<{ project: string; tokens: number }>
+  projectTokenMax: number
+  projectTokenTotal: number
 } {
   const monthStr = String(month).padStart(2, '0')
   const daysInMonth = new Date(year, month, 0).getDate()
@@ -3496,12 +4552,25 @@ function buildMonthSummary(
         ? tokenUsage.allTokens
         : tokenUsage.totalTokens
       : 0
-    return { date, hasReport, isMatched: hasReport, itemCount, tokenCount }
+    const tokenLabel = tokenUsage ? formatDailyTokenCount(tokenUsage) : '无用量记录'
+    return { date, hasReport, isMatched: hasReport, itemCount, tokenCount, tokenLabel }
   })
+  const projectTokenTotals = new Map<string, number>()
+  for (const report of reports.filter((item) => item.date.startsWith(`${year}-${monthStr}-`))) {
+    for (const [project, usage] of Object.entries(report.projectTokenUsage ?? {})) {
+      projectTokenTotals.set(project, (projectTokenTotals.get(project) ?? 0) + usage.allTokens)
+    }
+  }
+  const projectTokens = Array.from(projectTokenTotals.entries())
+    .map(([project, tokens]) => ({ project, tokens }))
+    .sort((left, right) => right.tokens - left.tokens || left.project.localeCompare(right.project))
   return {
     label: `${year}/${monthStr}`,
     reportCount: days.filter((day) => day.hasReport).length,
     days,
+    projectTokens,
+    projectTokenMax: Math.max(projectTokens[0]?.tokens ?? 0, 1),
+    projectTokenTotal: projectTokens.reduce((sum, item) => sum + item.tokens, 0),
   }
 }
 
@@ -3562,9 +4631,9 @@ function parseDailyReport(markdown: string): ReportProjectSection[] {
   })
 }
 
-/** 周报正文不再展示「投入分布」小节（右侧图表已承载），markdown 文件本身保留完整内容。 */
+/** 周报正文不再重复展示活跃日期小节（右侧图表已承载）；兼容旧版「投入分布」标题。 */
 function stripDistributionSection(markdown: string): string {
-  return `${markdown.replace(/\n## 投入分布[\s\S]*?(?=\n## |$)/, '').trimEnd()}\n`
+  return `${markdown.replace(/\n## (?:投入分布|项目活跃日期)[\s\S]*?(?=\n## |$)/, '').trimEnd()}\n`
 }
 
 /** 卡片列表只显示干净标题；重点标记 🔴 保留在 markdown 与详情弹窗中。 */
@@ -3597,11 +4666,6 @@ function displayTagLabel(label: string): string {
   return label.replace(/[（(].*?[）)]/g, '').replace(/\s+/g, ' ').trim()
 }
 
-function formatQaToolTokens(summary: QaRecordsSummary | undefined, tool: QaTool): string {
-  const value = summary?.tools.find((item) => item.tool === tool)?.tokenUsage.allTokens ?? 0
-  return formatTokenCompact(value)
-}
-
 function formatTokenCompact(value: number): string {
   if (value >= 1_000_000) {
     return `${(value / 1_000_000).toFixed(1).replace(/\.0$/, '')}m`
@@ -3613,14 +4677,8 @@ function formatTokenCompact(value: number): string {
 }
 
 function formatDailyTokenCount(usage: DailyTokenUsage): string {
-  return formatTokenCompact(usage.source === 'coding_tools' ? usage.allTokens : usage.totalTokens)
-}
-
-function formatTime(value: string): string {
-  if (!value) {
-    return '--:--'
-  }
-  return new Date(value).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })
+  if (usage.source === 'coding_tools') return `工具 ${formatTokenCompact(usage.allTokens)} token`
+  return `${usage.source === 'estimated' ? '约 ' : ''}模型 ${formatTokenCompact(usage.totalTokens)} token`
 }
 
 function formatDateTime(value: string): string {

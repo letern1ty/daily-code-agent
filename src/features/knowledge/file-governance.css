@@ -1,0 +1,35 @@
+.fileGovernance { color: #263b30; }
+.fileSummary, .fileQuery { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; margin: 0 0 14px; }
+.fileSummary button, .fileQuery button { border: 1px solid #d5e2d8; background: #fff; color: #365c43; }
+.fileSummary button[aria-pressed="true"] { background: #eaf3ec; border-color: #7da68b; color: #205a36; }
+.fileSummary strong { margin-left: 4px; font-variant-numeric: tabular-nums; }
+.fileSummary button:last-child { margin-left: auto; }
+.fileQuery input { flex: 1 1 180px; }
+.fileMeta, .fileRowBody, .fileRules { color: #4f6356; font-size: 13px; line-height: 1.7; }
+.fileRows { margin-top: 8px; border-top: 1px solid #dce5de; }
+.fileRows > details { border-bottom: 1px solid #dce5de; }
+.fileRows > details[open] { background: #f5f9f5; }
+.fileRows summary { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 12px; align-items: start; padding: 12px 8px; border-radius: 5px; cursor: pointer; }
+.fileRows summary::-webkit-details-marker { display: none; }
+.fileRows summary:hover { background: #edf5ee; }
+.fileRows summary > span { min-width: 0; overflow-wrap: anywhere; }
+.fileRows summary > span:last-child { text-align: right; font-variant-numeric: tabular-nums; }
+.fileRows strong { display: block; font-size: 14px; line-height: 1.55; }
+.fileRows small { display: block; margin-top: 3px; color: #596d5e; line-height: 1.45; }
+.fileRowBody { padding: 0 10px 15px; overflow-wrap: anywhere; }
+.fileRowBody dl { display: grid; grid-template-columns: minmax(80px, auto) minmax(0,1fr); gap: 7px 14px; }
+.fileRowBody dd, .fileRules dd { margin: 0; }
+.fileRowBody a { display: inline-block; padding: 5px 0; color: #245c3c; text-decoration: underline; }
+.fileRowBody button { margin: 2px 4px 2px 0; overflow-wrap: anywhere; }
+.fileConclusion { white-space: pre-wrap; }
+.fileRules { margin: 16px 0 0; padding-top: 10px; border-top: 1px solid #dae3dc; }
+.fileRules summary { cursor: pointer; font-weight: 600; }
+.fileRules dt { margin: 8px 0 2px; font-weight: 600; }
+@media (max-width: 640px) {
+  .knowledgePage .knowledgeTabs { overflow-x: auto; scrollbar-width: thin; max-width: 100%; min-width: 0; }
+  .knowledgePage .knowledgeTabs > button { flex: none; white-space: nowrap; }
+  .fileSummary button:last-child { margin-left: 0; }
+  .fileQuery input { flex-basis: 100%; }
+  .fileRowBody dl { grid-template-columns: minmax(0,1fr); gap: 2px; }
+  .fileRowBody dt:not(:first-child) { margin-top: 7px; }
+}

@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import {
   readOperations,
+  filterKbRecords,
   summarizeAudit,
   summarizeAuditDetails,
   summarizeCollections,
@@ -47,6 +48,16 @@ const records: KnowledgeRecord[] = [
 ]
 
 describe('kbDashboard', () => {
+  test('searches records beyond the dashboard recent index with pagination', () => {
+    const many = Array.from({ length: 200 }, (_, index): KnowledgeRecord => ({
+      collection: 'notes', id: `note-${index}`, document: index === 0 ? '隐藏在旧记录的关键决策' : '普通记录',
+      metadata: { project: 'demo', date: `2026-10-${String(Math.min(31, index + 1)).padStart(2, '0')}` },
+    }))
+    expect(filterKbRecords(many, '关键决策').records.map((record) => record.id)).toEqual(['note-0'])
+    expect(filterKbRecords(many, '', { offset: 20, limit: 20 })).toMatchObject({ total: 200, records: expect.any(Array) })
+    expect(filterKbRecords(many, '关键决策', { project: 'other' }).total).toBe(0)
+  })
+
   test('summarizes records by collection in fixed order', () => {
     expect(summarizeCollections(records)).toEqual([
       { collection: 'notes', count: 1 },

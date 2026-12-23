@@ -17,11 +17,16 @@ dist-ssr
 reports
 profiles
 tags
+daily-code-agent-share.zip
 
 # Agent 工具运行态（会话临时状态与本地图数据库）
 .superpowers/
 .code-review-graph/
 .tmp-agent-run/
+
+# Python
+__pycache__/
+*.pyc
 
 # Editor directories and files
 .vscode/*

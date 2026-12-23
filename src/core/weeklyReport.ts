@@ -1,4 +1,4 @@
-import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises'
+import { mkdir, readdir, readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import OpenAI from 'openai'
 import { addDays, format, startOfWeek } from 'date-fns'
@@ -8,6 +8,8 @@ import { loadOkr } from './okr'
 import { collectProjectStats } from './projectStats'
 import type { ProjectStatsResult } from './projectStats'
 import { hasDegradedBanner } from './renderMarkdown'
+import { getWeeklyRevision, saveGeneratedWeekly } from './weeklyHistory'
+import { getReportRevision } from './reportHistory'
 import type { OkrData, WeeklyReportRecord } from './types'
 
 export interface WeeklyRange {
@@ -20,6 +22,10 @@ export interface WeeklyReportResult {
   to: string
   path: string
   markdown: string
+  protected?: boolean
+  /** 仅模型调用或响应异常时降级；无 key/无素材的正常规则产出不视为失败。 */
+  degraded: boolean
+  failureReason?: string
 }
 
 /** 包含指定日期的自然周（周一 ~ 周日）。 */
@@ -39,37 +45,51 @@ const WEEKLY_SYSTEM_PROMPT = [
   '## 其他进展',
   '- **<项目名>**：<一行一条>',
   '',
-  '## 投入分布',
+  '## 项目活跃日期',
   '- 公司（<X> 天）：<体系A> a 天 ｜ <体系B> b 天',
   '- 个人（<Y> 天）：<体系C> c 天 ｜ <体系D> d 天',
   '',
-  '规则：本周重点 3-5 条，优先选跨多天推进或标了 🔴 的工作线；同一工作线不同天的条目必须合并成一条叙述脉络；其他进展一行一条、不与重点重复；投入分布严格分公司/个人两行，体系归属与合计天数直接使用输入的 systemStats（category 字段）与 categoryDays，不得自行推算；只依据输入事实，不得虚构；语言精练，总长控制在 400 字以内。',
-  '若输入含 okr 字段：在「投入分布」之后追加「## OKR 进展」小节，每条 KR 一行：`- **<KR编号>**：<本周与该 KR 直接相关的进展，一句话，引用具体工作线>`；与任何 KR 都无关的工作不要硬凑，某条 KR 本周无进展就写「本周无直接进展」；输入不含 okr 字段则不要输出该小节。',
+  '规则：本周重点 3-5 条，优先选跨多天推进或标了 🔴 的工作线；同一工作线不同天的条目必须合并成一条叙述脉络；其他进展一行一条、不与重点重复；项目活跃日期使用输入的 systemStats（category 字段）与 categoryDays，未归类单列，不得自行推算或算作公司；同一天可属于多个项目或分类，不能相加当作工时；只依据输入事实，不得虚构；语言精练，总长控制在 400 字以内。',
+  '若输入含 okr 字段：在「项目活跃日期」之后追加「## OKR 进展」小节，每条 KR 一行：`- **<KR编号>**：<本周与该 KR 直接相关的进展，一句话，引用具体工作线>`；与任何 KR 都无关的工作不要硬凑，某条 KR 本周无进展就写「本周无直接进展」；输入不含 okr 字段则不要输出该小节。',
 ].join('\n')
 
 /**
  * 生成周报。默认覆盖"当前本周"（周一→今天的滚动累计），每日日报后刷新，周日 21:00 定格为完整版；
  * 传 dateInWeek 则生成该日期所在的那一周（用于补历史周）。
  */
-export async function runWeeklyReport(config: AgentConfig, dateInWeek?: string): Promise<WeeklyReportResult> {
+export async function runWeeklyReport(config: AgentConfig, dateInWeek?: string, confirmedOnly = false): Promise<WeeklyReportResult> {
   const today = format(new Date(), 'yyyy-MM-dd')
   const range = weekRangeContaining(dateInWeek ?? today)
   const stats = await collectProjectStats(config, range)
-  const dailies = await readDailyReports(config, range)
+  const dailies = await readDailyReports(config, range, confirmedOnly)
   const okr = await loadOkr(config)
 
-  // 配了 key 且有素材时 LLM 是硬依赖：失败直接抛错、不写盘，保留上一次的滚动周报，下次触发再刷。
-  // 规则拼装版只服务两种预期场景：未配 key、目标周没有任何日报。
-  const markdown =
-    config.llmApiKey && dailies.length
-      ? await summarizeWeekly(config, range, stats, dailies, okr)
-      : buildFallbackWeekly(range, stats, dailies)
+  // 配了 key 且有素材时优先走 LLM；失败时回落到规则拼装，保证周报不因为模型波动断档。
+  const summary = await summarizeWeeklySafely(config, range, stats, dailies, okr)
 
   const weeklyDir = join(config.reportDir, 'weekly')
   await mkdir(weeklyDir, { recursive: true })
   const path = join(weeklyDir, `${range.from}_${range.to}.md`)
-  await writeFile(path, markdown, 'utf8')
-  return { ...range, path, markdown }
+  const saved = await saveGeneratedWeekly(config, range, summary.markdown)
+  return { ...range, path, markdown: saved.markdown, protected: saved.protected, degraded: summary.degraded, failureReason: summary.failureReason }
+}
+
+async function summarizeWeeklySafely(
+  config: AgentConfig,
+  range: WeeklyRange,
+  stats: ProjectStatsResult,
+  dailies: Array<{ date: string; markdown: string }>,
+  okr: OkrData | null = null,
+): Promise<{ markdown: string; degraded: boolean; failureReason?: string }> {
+  if (!config.llmApiKey || !dailies.length) {
+    return { markdown: buildFallbackWeekly(range, stats, dailies), degraded: false }
+  }
+  try {
+    return { markdown: await summarizeWeekly(config, range, stats, dailies, okr), degraded: false }
+  } catch (error) {
+    console.warn('[daily-code-agent] summarizeWeekly failed, using fallback weekly:', error instanceof Error ? error.message : error)
+    return { markdown: buildFallbackWeekly(range, stats, dailies), degraded: true, failureReason: error instanceof Error ? error.message : String(error) }
+  }
 }
 
 const WEEKLY_FILE_PATTERN = /^(\d{4}-\d{2}-\d{2})_(\d{4}-\d{2}-\d{2})\.md$/
@@ -99,7 +119,7 @@ export async function listWeeklyReports(config: AgentConfig): Promise<WeeklyRepo
     const range = { from: match[1], to: match[2] }
     // 统计是附属信息，失败退化为空值，不能把整条周报（正文已读出）吞掉
     let systemStats: WeeklyReportRecord['systemStats'] = []
-    let categoryDays: WeeklyReportRecord['categoryDays'] = { work: 0, personal: 0 }
+    let categoryDays: WeeklyReportRecord['categoryDays'] = { work: 0, personal: 0, unknown: 0 }
     try {
       const stats = await collectProjectStats(config, range)
       systemStats = stats.systemStats.map(({ system, days, category }) => ({ system, days, category }))
@@ -107,21 +127,24 @@ export async function listWeeklyReports(config: AgentConfig): Promise<WeeklyRepo
     } catch (error) {
       console.warn('[daily-code-agent] weekly stats failed:', error instanceof Error ? error.message : error)
     }
+    const revision = await getWeeklyRevision(config, range)
     records.push({
       ...range,
       markdown,
       degraded: hasDegradedBanner(markdown),
       systemStats,
       categoryDays,
+      ...(revision ? { status: revision.status, version: revision.version, candidateMarkdown: revision.candidateMarkdown } : {}),
     })
   }
   return records.sort((a, b) => b.from.localeCompare(a.from))
 }
 
-async function readDailyReports(config: AgentConfig, range: WeeklyRange): Promise<Array<{ date: string; markdown: string }>> {
+async function readDailyReports(config: AgentConfig, range: WeeklyRange, confirmedOnly = false): Promise<Array<{ date: string; markdown: string }>> {
   const dailies: Array<{ date: string; markdown: string }> = []
   for (let date = range.from; date <= range.to; date = format(addDays(new Date(`${date}T12:00:00`), 1), 'yyyy-MM-dd')) {
     try {
+      if (confirmedOnly && (await getReportRevision(config, date))?.status !== 'confirmed') continue
       dailies.push({ date, markdown: await readFile(join(config.reportDir, `${date}.md`), 'utf8') })
     } catch {
       // 周末/缺失日无日报，跳过
@@ -196,7 +219,7 @@ function buildFallbackWeekly(
       .join(' ｜ ')
     return `- ${category === 'work' ? '公司' : '个人'}（${stats.categoryDays[category]} 天）：${parts || '无'}`
   }
-  const distribution = `${distributionLine('work')}\n${distributionLine('personal')}`
+  const distribution = `${distributionLine('work')}\n${distributionLine('personal')}${stats.categoryDays.unknown ? `\n- 未归类（${stats.categoryDays.unknown} 天）：待核实项目归属` : ''}`
   const highlights = dailies.flatMap(({ date, markdown }) =>
     markdown
       .split('\n')
@@ -211,9 +234,9 @@ function buildFallbackWeekly(
     '## 各日需求',
     ...(highlights.length ? highlights : ['- 本周无日报数据']),
     '',
-    '## 投入分布',
+    '## 项目活跃日期',
     distribution,
+    '> 活跃日期表示有日报事项或 coding 工具记录；同一天可计入多个项目或分类，不等于工时。',
     '',
   ].join('\n')
 }
-

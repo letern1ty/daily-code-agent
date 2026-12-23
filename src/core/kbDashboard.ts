@@ -2,6 +2,7 @@ import { existsSync } from 'node:fs'
 import { readdir, readFile, stat } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { homedir } from 'node:os'
+import { firstScanRoot, resolveScanRoot } from './config'
 import { createKbAuditReport, type KbAuditReport } from './kbAudit'
 import { readChromaRecords } from './chromaSqlite'
 import { readWeeklyAudits } from './kbHealth'
@@ -50,10 +51,10 @@ interface ProjectAliasFile {
 export async function createKbDashboardData(options: KbDashboardOptions = {}): Promise<KbDashboardData> {
   const hupuKbRoot = options.hupuKbRoot ?? join(homedir(), '.hupu-kb')
   const dbPath = options.dbPath ?? join(hupuKbRoot, 'chroma_db/chroma.sqlite3')
-  const codeRoot = options.codeRoot ?? '/Users/litianyu/code'
+  const codeRoot = options.codeRoot ?? firstScanRoot(resolveScanRoot(process.env.SCAN_ROOT))
   const now = options.now ?? new Date()
 
-  const records = await readChromaRecords({ dbPath, collections: [...KB_COLLECTIONS] })
+  const records = await readRecordsIfAvailable(dbPath)
   const audit = createKbAuditReport(records, formatDate(now))
   const [operations, aliasSummary, markdownMemories, memoryFileSet, weeklyAudits] = await Promise.all([
     readOperations(join(hupuKbRoot, 'operations.jsonl')),
@@ -88,8 +89,46 @@ export async function findKbRecord(
 ): Promise<KbRecordSummary | null> {
   const hupuKbRoot = options.hupuKbRoot ?? join(homedir(), '.hupu-kb')
   const dbPath = options.dbPath ?? join(hupuKbRoot, 'chroma_db/chroma.sqlite3')
-  const records = await readChromaRecords({ dbPath, collections: [...KB_COLLECTIONS] })
+  const records = await readRecordsIfAvailable(dbPath)
   return records.find((record) => record.id === recordId) ?? null
+}
+
+export async function searchKbRecords(
+  query: string,
+  options: KbDashboardOptions & { collection?: string; project?: string; offset?: number; limit?: number } = {},
+): Promise<{ total: number; records: KbRecordSummary[] }> {
+  const hupuKbRoot = options.hupuKbRoot ?? join(homedir(), '.hupu-kb')
+  const dbPath = options.dbPath ?? join(hupuKbRoot, 'chroma_db/chroma.sqlite3')
+  const records = await readRecordsIfAvailable(dbPath)
+  return filterKbRecords(records, query, options)
+}
+
+export function filterKbRecords(
+  records: KnowledgeRecord[], query: string,
+  options: { collection?: string; project?: string; offset?: number; limit?: number } = {},
+): { total: number; records: KbRecordSummary[] } {
+  const needle = query.trim().toLocaleLowerCase()
+  const filtered = records.filter((record) => {
+    if (options.collection && record.collection !== options.collection) return false
+    if (options.project && metadataText(record, 'project') !== options.project) return false
+    if (!needle) return true
+    return [record.id, record.document, record.collection, ...Object.values(record.metadata).map(String)]
+      .some((value) => value.toLocaleLowerCase().includes(needle))
+  }).sort((left, right) => metadataText(right, 'date').localeCompare(metadataText(left, 'date')) || right.id.localeCompare(left.id))
+  const offset = Math.max(0, options.offset ?? 0)
+  const limit = Math.min(100, Math.max(1, options.limit ?? 20))
+  return {
+    total: filtered.length,
+    records: filtered.slice(offset, offset + limit).map((record) => ({
+      collection: record.collection, id: record.id, document: record.document, metadata: record.metadata,
+    })),
+  }
+}
+
+async function readRecordsIfAvailable(dbPath: string): Promise<KnowledgeRecord[]> {
+  // 知识库是可选集成：Chroma 数据库不存在时返回空集合，页面展示为空而不是 500。
+  if (!existsSync(dbPath)) return []
+  return readChromaRecords({ dbPath, collections: [...KB_COLLECTIONS] })
 }
 
 export function summarizeCollections(records: KnowledgeRecord[]): KbCollectionSummary[] {
